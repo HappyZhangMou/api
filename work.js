@@ -381,10 +381,23 @@ async function runGeoPhase(env, lines, timeBudgetMs) {
 
   let resolved = new Map();
   if (uniqueIps.length > 0) {
-    const lookup = await resolveIpLocations(uniqueIps);
+    // 归属源整体故障（限流/不可用）时进入冷却，避免 cron 每 5 分钟、
+    // 以及下游每次拉取都重复打满三个外部 API，反过来加重限流。
+    if (isGeoLookupCoolingDown()) {
+      console.warn('[IP API] lookup cooling down after total failure; skip this round.');
+      return stats;
+    }
+    // 连续多轮无法达成多数票时，降级接受单源结果，打破永久 #未处理 的僵局。
+    const lookup = await resolveIpLocations(uniqueIps, geoFailRounds >= GEO_FAIL_FALLBACK_ROUNDS);
     resolved = lookup.resolved;
     if (lookup.status !== 'ok') {
       console.warn(`[IP API] batch lookup status: ${lookup.status}; unresolved kept pending.`);
+    }
+    // 本轮有 IP 行参与查询但一个都没解析出来，记为一轮失败；全部解析则清零。
+    if (lookup.resolved.size === 0) {
+      noteGeoLookupFailure();
+    } else {
+      resetGeoLookupFailures();
     }
   }
 
@@ -428,6 +441,29 @@ async function runGeoPhase(env, lines, timeBudgetMs) {
   }
 
   return stats;
+}
+
+// 归属查询失败追踪（实例内状态，多实例间互不影响，属于保守行为）：
+// - 一轮查询零结果 → 记一轮失败并冷却 GEO_FAILURE_COOLDOWN_MS；
+// - 连续 GEO_FAIL_FALLBACK_ROUNDS 轮失败 → 下一轮起接受单源结果（防止两源
+//   长期不可用时多数票永远达不到、节点永久滞留 #未处理）。
+let geoFailRounds = 0;
+let geoLookupCooldownUntil = 0;
+const GEO_FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
+const GEO_FAIL_FALLBACK_ROUNDS = 3;
+
+function isGeoLookupCoolingDown() {
+  return Date.now() < geoLookupCooldownUntil;
+}
+
+function noteGeoLookupFailure() {
+  geoFailRounds++;
+  geoLookupCooldownUntil = Date.now() + GEO_FAILURE_COOLDOWN_MS;
+}
+
+function resetGeoLookupFailures() {
+  geoFailRounds = 0;
+  geoLookupCooldownUntil = 0;
 }
 
 // 阶段二：对已归属的节点测延迟，写回 #地区|Nms；超区间或不通则删除/保留待测。
@@ -481,6 +517,7 @@ async function runSpeedPhase(lines, timeBudgetMs) {
       const fails = bumpFailCount(targets[i].line);
       if (fails >= MAX_SPEED_FAILS) {
         lines[targets[i].index] = null;
+        speedFailCounts.delete(targets[i].line);
         stats.deleted++;
       } else {
         lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
@@ -488,9 +525,11 @@ async function runSpeedPhase(lines, timeBudgetMs) {
       }
     } else if (r.deleted) {
       lines[targets[i].index] = null;
+      speedFailCounts.delete(targets[i].line);
       stats.deleted++;
     } else {
       lines[targets[i].index] = r.line;
+      speedFailCounts.delete(targets[i].line);
       stats.processed++;
     }
   }
@@ -499,11 +538,16 @@ async function runSpeedPhase(lines, timeBudgetMs) {
 }
 
 // 测速失败计数：同一节点连续失败达到阈值即淘汰，避免永久滞留。
+// 节点离开测速队列（成功/淘汰）时必须清除计数，否则 /reprocess 后旧计数
+// 会导致提前淘汰；长跑 isolate 中 Map 也会无限增长。
 const speedFailCounts = new Map();
+const SPEED_FAIL_COUNT_CAP = 10000;
 
 function bumpFailCount(key) {
   const next = (speedFailCounts.get(key) || 0) + 1;
   speedFailCounts.set(key, next);
+  // 兜底：异常路径（如预算中断）下计数可能残留，超限即全清，保住上限。
+  if (speedFailCounts.size > SPEED_FAIL_COUNT_CAP) speedFailCounts.clear();
   return next;
 }
 
@@ -695,6 +739,7 @@ async function handleReprocess(env, ctx, corsHeaders) {
       });
     }
 
+    speedFailCounts.clear();
     await writeCachedAggregate(env, updatedLines.join('\n'));
     if (ctx) ctx.waitUntil(processIpQueue(env));
 
@@ -715,6 +760,7 @@ async function handleReprocess(env, ctx, corsHeaders) {
 // 导致 waitUntil 超时、本轮处理被中断。交给下一次 cron 触发即可。
 async function handleReset(env, ctx, corsHeaders) {
   try {
+    speedFailCounts.clear();
     await env.LINKS_KV.put('upstream_hash', 'reset-' + Date.now());
     const output = await aggregateLinks(env);
     const pending = (output.match(/#未处理/g) || []).length;
@@ -796,15 +842,15 @@ async function handleGeoProbe(url) {
   });
 }
 
-// ==================== /fetch 端点（直接返回当前缓存） ====================
+// ==================== /fetch 端点（返回前确保归属地已完成） ====================
 async function handleFetch(env, corsHeaders, ctx) {
-  // 始终直接返回当前缓存内容（可能包含 #未处理 与已完成结果混合的状态）
   try {
     const cached = await env.LINKS_KV.get('cached_aggregate');
     if (cached !== null && cached !== undefined) {
-      // 处理进度由 cron 定时任务或 /process-now、/reprocess 推进；
-      // 这里不再每次访问都触发后台任务，避免并发叠加与子请求/写入浪费
-      return new Response(cached, {
+      // 保险机制：下游拉取时若仍有 #未处理，先同步完成归属地解析再返回；
+      // 测速可以滞后（允许带 #待测速），但归属地必须先有。
+      const ensured = await ensureGeoBeforeServe(env, cached);
+      return new Response(ensured, {
         headers: { 
           ...corsHeaders, 
           'Content-Type': 'text/plain; charset=utf-8',
@@ -821,8 +867,9 @@ async function handleFetch(env, corsHeaders, ctx) {
   try {
     // 缓存不存在：同步聚合并在有 ctx 时启动后台 IP 处理
     const output = await aggregateLinks(env);
-    // aggregateLinks 会写入缓存；IP 队列由每分钟 Cron 独立处理。
-    return new Response(output, {
+    // aggregateLinks 会写入缓存；返回前同样先补齐归属地。
+    const ensured = await ensureGeoBeforeServe(env, output);
+    return new Response(ensured, {
       headers: { 
         ...corsHeaders, 
         'Content-Type': 'text/plain; charset=utf-8',
@@ -835,6 +882,39 @@ async function handleFetch(env, corsHeaders, ctx) {
       status: 502,
       headers: { ...corsHeaders, 'Content-Type': 'text/plain; charset=utf-8' }
     });
+  }
+}
+
+// 拉取前的归属地保险：把 #未处理 同步解析为归属地后再返回。
+// 只做归属阶段，不做测速——测速结果允许缺失，归属地不允许缺失。
+async function ensureGeoBeforeServe(env, cached) {
+  if (!cached.includes('#未处理')) return cached;
+
+  // 锁被 cron / 管理入口占用时，为避免整份覆盖写互相丢结果，
+  // 在副本上解析后直接返回给下游，不落盘；持久化交给正在运行的那轮。
+  const persist = tryAcquireLock();
+  try {
+    const current = persist
+      ? (await env.LINKS_KV.get('cached_aggregate')) || cached
+      : cached;
+    if (!current.includes('#未处理')) return current;
+
+    const lines = current.split('\n');
+    const geoStats = await runGeoPhase(env, lines, HTTP_RUN_BUDGET_MS);
+    if (!geoStats.changed) return current;
+
+    const output = sortLinesByLatency(lines.filter(line => line !== null)).join('\n');
+    if (persist) {
+      await writeCachedAggregate(env, output);
+      console.log(`[Fetch] Geo ensured before serve: +${geoStats.processed} (deferred ${geoStats.deferred}, deleted ${geoStats.deleted})`);
+    }
+    return output;
+  } catch (e) {
+    // 归属接口整体故障等极端情况：兜底返回原缓存，不阻断下游
+    console.error('[Fetch] ensureGeoBeforeServe failed:', e.message);
+    return cached;
+  } finally {
+    if (persist) releaseLock();
   }
 }
 
@@ -1027,8 +1107,10 @@ async function getIpLocationBatchGeoJs(cleanIps) {
   }
 }
 
-// 三个免费批量接口按国家代码投票；至少两家一致才采纳。
-async function resolveIpLocations(uniqueIps) {
+// 三个免费批量接口按国家代码投票；默认至少两家一致才采纳。
+// allowSingleSource 为 true（连续多轮失败后）时，任一源有结果即采纳，
+// 避免两个源长期不可用时节点永远停留在 #未处理。
+async function resolveIpLocations(uniqueIps, allowSingleSource = false) {
   const resolved = new Map();
   const unresolved = new Map();
   let status = 'ok';
@@ -1064,7 +1146,8 @@ async function resolveIpLocations(uniqueIps) {
         votes.set(code, vote);
       }
       const rankedVotes = [...votes.values()].sort((left, right) => right.count - left.count);
-      if (rankedVotes.length && rankedVotes[0].count >= 2 &&
+      const minVotes = allowSingleSource ? 1 : 2;
+      if (rankedVotes.length && rankedVotes[0].count >= minVotes &&
           rankedVotes[0].count > (rankedVotes[1]?.count || 0)) {
         resolved.set(ip, rankedVotes[0].result);
       } else {
