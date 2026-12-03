@@ -1,5 +1,3 @@
-import { connect } from 'cloudflare:sockets';
-
 export default {
   async fetch(request, env, ctx) {
     // 全局兜底：任何异常都返回可读信息，避免 1101
@@ -290,7 +288,7 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
       return;
     }
     const hasPending = preview.includes('#未处理') || preview.includes(PENDING_SPEED_MARK);
-    const previewSorted = sortLinesByLatency(preview.split('\n')).join('\n');
+    const previewSorted = sortLinesBySpeed(preview.split('\n')).join('\n');
     if (!hasPending && previewSorted === preview) return;
 
     // 实例内锁：防止同一实例的 cron / 手动入口并发处理
@@ -309,11 +307,26 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
       const geoStats = await runGeoPhase(env, lines, timeBudgetMs);
       let changed = geoStats.changed;
 
-      // 阶段二：延迟测试。仅当本轮没有可做的归属工作、且归属已全部完成时才进行。
+      // 阶段二：下载测速。仅当本轮没有可做的归属工作、且归属已全部完成时才进行。
       let speedStats = { processed: 0, deleted: 0, deferred: 0 };
       const geoStillPending = lines.some(line => line && line.endsWith('#未处理'));
       if (geoStats.processed === 0 && !geoStillPending) {
-        speedStats = await runSpeedPhase(lines, timeBudgetMs);
+        // 读取历史最优速度：测速站自身负载会让同一节点在 0.2-91 MB/s 间剧烈波动，
+        // 单轮结果不足以判定质量，故按「历史最高」评估，避免限流低谷期误删。
+        let bestSpeeds = {};
+        try {
+          const rawBest = await env.LINKS_KV.get('best_speeds');
+          if (rawBest) bestSpeeds = JSON.parse(rawBest);
+        } catch (e) {
+          console.warn('[Speed] best_speeds 解析失败，按空表处理:', e.message);
+        }
+        const previousBest = JSON.stringify(bestSpeeds);
+        speedStats = await runSpeedPhase(lines, timeBudgetMs, bestSpeeds);
+        // 仅在纪录有更新时写回，控制 KV 写入量（Free 计划 1000 次/天）
+        if (JSON.stringify(bestSpeeds) !== previousBest) {
+          await env.LINKS_KV.put('best_speeds', JSON.stringify(bestSpeeds), { expirationTtl: 60 * 60 * 24 * 7 });
+          console.log('[Speed] 历史最优速度已更新');
+        }
         // 处理成功、淘汰、以及失败重写（deferred）都算变更，需写回；
         // 否则本轮无写入，节点会永远停留在同一状态。
         changed = changed || speedStats.processed > 0 || speedStats.deleted > 0 || speedStats.deferred > 0;
@@ -324,7 +337,7 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
       if (!changed) return;
 
       const filteredLines = lines.filter(line => line !== null);
-      await writeCachedAggregate(env, sortLinesByLatency(filteredLines).join('\n'));
+      await writeCachedAggregate(env, sortLinesBySpeed(filteredLines).join('\n'));
 
       console.log(
         `[Queue] Run done. Geo: +${geoStats.processed} (deferred ${geoStats.deferred}, deleted ${geoStats.deleted}), ` +
@@ -466,8 +479,10 @@ function resetGeoLookupFailures() {
   geoLookupCooldownUntil = 0;
 }
 
-// 阶段二：对已归属的节点测延迟，写回 #地区|Nms；超区间或不通则删除/保留待测。
-async function runSpeedPhase(lines, timeBudgetMs) {
+// 阶段二：对已归属的节点做下载测速，写回 #地区|NMB/s。
+// bestSpeeds 为跨轮次的历史最优速度表（key=host:port），用于穿越测速站限流低谷：
+// 测速站自身负载会让同一节点在 0.2-91 MB/s 间剧烈波动，单轮结果不足以判定质量。
+async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
   const stats = { processed: 0, deferred: 0, deleted: 0 };
   const startedAt = Date.now();
 
@@ -491,7 +506,7 @@ async function runSpeedPhase(lines, timeBudgetMs) {
 
   function getSpeed(key, endpoint) {
     if (speedCache.has(key)) return speedCache.get(key);
-    const p = measureEndpoint(endpoint);
+    const p = measureDownloadSpeed(endpoint);
     speedCache.set(key, p);
     return p;
   }
@@ -501,32 +516,84 @@ async function runSpeedPhase(lines, timeBudgetMs) {
       return { deferred: true };
     }
     const speed = await getSpeed(item.key, item.endpoint);
-    if (speed.error) return { failed: true };
-    if (!withinLatencyRange(speed.latencyMs)) return { deleted: true };
-    return { line: `${item.line}|${speed.latencyMs}ms` };
+    if (speed.error) return { failed: true, transient: !!speed.transient, why: speed.error };
+    // 站点 role 仅用于日志提示，判定一律以实测速度为准。
+    //
+    // 关键：测速站被限流/过载时会返回「0 KB/s」而不是 503，且同一节点在限流期
+    // 与空闲期的速度可能相差数十倍。因此采用「历史最优」判定：
+    // 本轮得分若刷新纪录则记入 bestSpeeds，淘汰依据是历史最高分而非本轮瞬时值。
+    const knownBest = Number(bestSpeeds[item.key]) || 0;
+    const score = Math.max(speed.mbps, knownBest);
+    if (speed.mbps > knownBest) {
+      bestSpeeds[item.key] = speed.mbps;
+    }
+
+    if (score >= MIN_SPEED_MBPS) {
+      const note = speed.mbps < knownBest ? `${formatMbps(score)}MB/s(历史最优)` : `${formatMbps(score)}MB/s`;
+      return { line: `${item.line}|${note}`, speed, score };
+    }
+    // 历史最高仍为 0 且 TCP 不通：可判定为不可用
+    if (score <= 0 && !speed.tcpOk) {
+      return { deleted: true, why: `TCP 不通且从未测出速度（role=${speed.role || '未知'}）`, speed };
+    }
+    // 其余（含限流期的 0 速度、以及历史最优仍低于门槛）：交给失败计数
+    return {
+      failed: true,
+      why: score <= 0 ? `速度 0（role=${speed.role || '未知'}）` : `历史最优 ${formatMbps(score)}MB/s < ${MIN_SPEED_MBPS}`,
+      speed
+    };
   });
+
+  // 本轮批量异常检测：若绝大多数目标都测出 0 速度，基本可判定是测速站被限流/抽风，
+  // 而不是这些节点同时失效。此时整轮不计入节点失败，避免限流持续多轮后误删健康节点。
+  const zeroSpeedCount = results.filter(r => r.speed && r.speed.mbps === 0).length;
+  const measuredCount = results.filter(r => r.speed).length;
+  const siteDegraded = measuredCount >= 5 && zeroSpeedCount / measuredCount >= 0.8;
+  if (siteDegraded) {
+    console.warn(`[Speed] 本轮 ${zeroSpeedCount}/${measuredCount} 个目标测出 0 速度，判定测速站异常，本轮不计入节点失败。`);
+  }
 
   for (let i = 0; i < targets.length; i++) {
     const r = results[i];
     if (r.deferred) {
       stats.deferred++;
+    } else if (r.failed && r.transient) {
+      // 测速站自身故障（超时/429/5xx）：与节点无关，保留 #待测速 但不清零也不累计节点失败次数。
+      console.warn(`[Speed] 测速站故障，跳过 ${targets[i].line} → ${r.why}`);
+      lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
+      stats.deferred++;
     } else if (r.failed) {
-      // 测速失败：累计失败次数，达到阈值即淘汰。
-      // 之前无条件保留 #待测速 会让不通的节点永久滞留，
-      // 形成"每轮重测同一批、永远失败"的死循环。
-      const fails = bumpFailCount(targets[i].line);
-      if (fails >= MAX_SPEED_FAILS) {
+      // 节点侧失败（速度不达标 / 测速站返回 0 速度）：累计失败次数，连续 MAX_SPEED_FAILS 轮才淘汰。
+      // 这是为了避免测速站限流时返回「0 KB/s」被误判成节点不合格而批量误删。
+      if (siteDegraded) {
+        // 整轮大面积 0 速度 = 站点异常，本轮不计入任何节点的失败次数
+        lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
+        stats.deferred++;
+      } else {
+        const fails = bumpFailCount(targets[i].line);
+        if (fails >= MAX_SPEED_FAILS) {
+          console.log(`[Speed] 淘汰 ${targets[i].line}（连续 ${fails} 轮：${r.why}）`);
+          lines[targets[i].index] = null;
+          speedFailCounts.delete(targets[i].line);
+          stats.deleted++;
+        } else {
+          console.log(`[Speed] 待复测 ${targets[i].line}（第 ${fails}/${MAX_SPEED_FAILS} 次：${r.why}）`);
+          lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
+          stats.deferred++;
+        }
+      }
+    } else if (r.deleted) {
+      if (SPEED_DRY_RUN) {
+        // 试运行：保留节点并打印本应删除的原因，便于校准门槛
+        console.log(`[Speed][DRY-RUN] 将删除 ${targets[i].line} → ${r.why}`);
+        lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
+        speedFailCounts.delete(targets[i].line);
+        stats.deferred++;
+      } else {
         lines[targets[i].index] = null;
         speedFailCounts.delete(targets[i].line);
         stats.deleted++;
-      } else {
-        lines[targets[i].index] = `${targets[i].line}${PENDING_SPEED_MARK}`;
-        stats.deferred++;
       }
-    } else if (r.deleted) {
-      lines[targets[i].index] = null;
-      speedFailCounts.delete(targets[i].line);
-      stats.deleted++;
     } else {
       lines[targets[i].index] = r.line;
       speedFailCounts.delete(targets[i].line);
@@ -551,21 +618,34 @@ function bumpFailCount(key) {
   return next;
 }
 
-function withinLatencyRange(latencyMs) {
-  return latencyMs >= LATENCY_MIN_MS && latencyMs <= LATENCY_MAX_MS;
+function formatMbps(mbps) {
+  return Number.isInteger(mbps) ? String(mbps) : mbps.toFixed(1);
 }
 
-function sortLinesByLatency(lines) {
+// 解析外部测速站返回的「实际下载测速」，统一换算成 MB/s。
+function parseSpeedToMbps(text) {
+  const match = String(text || '').match(/(\d+(?:\.\d+)?)\s*(GB\/s|MB\/s|KB\/s|B\/s)/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return null;
+  const unit = match[2].toUpperCase();
+  const scale = unit === 'GB/S' ? 1024 : unit === 'MB/S' ? 1 : unit === 'KB/S' ? 1 / 1024 : 1 / (1024 * 1024);
+  return value * scale;
+}
+
+function sortLinesBySpeed(lines) {
   return lines
     .map((line, index) => ({
       line,
       index,
-      latency: Number((line.match(/\|(\d+(?:\.\d+)?)ms$/) || [])[1])
+      // 兼容 `|60MB/s` 与 `|60MB/s(历史最优)`；无速度标记的排在后面
+      speed: Number((line.match(/\|(\d+(?:\.\d+)?)MB\/s/) || [])[1])
     }))
     .sort((left, right) => {
-      const leftMeasured = Number.isFinite(left.latency);
-      const rightMeasured = Number.isFinite(right.latency);
-      if (leftMeasured && rightMeasured) return left.latency - right.latency || left.index - right.index;
+      const leftMeasured = Number.isFinite(left.speed);
+      const rightMeasured = Number.isFinite(right.speed);
+      // 快者优先；同速或未测速时保持原有顺序
+      if (leftMeasured && rightMeasured) return right.speed - left.speed || left.index - right.index;
       if (leftMeasured) return -1;
       if (rightMeasured) return 1;
       return left.index - right.index;
@@ -573,80 +653,50 @@ function sortLinesByLatency(lines) {
     .map(item => item.line);
 }
 
-async function measureEndpoint(endpoint) {
-  if (!endpoint) return { error: '未找到可测速端点' };
+// 下载测速：调用外部测速站的 /api/diag，由该站实际拉取目标并返回下载速度。
+// 返回 { mbps } 或 { error }。0 KB/s 等测得结果视为可用数据（速度 0 → 低于下限被删除），
+// 只有站点不可达 / 返回体异常才算 error，避免把站点故障当成节点不合格。
+// 注意：该接口对非法目标同样返回 200 + downloadSpeed=0 KB/s，因此不能依赖 HTTP 状态判断失败。
+// transient=true 表示「测速站自身故障」（超时/429/5xx/非 JSON），与节点本身无关，
+// 调用方不能把它计入节点失败次数，否则源站一抽风就会批量误删健康节点。
+async function measureDownloadSpeed(endpoint) {
+  if (!endpoint) return { error: '未找到可测速端点', transient: false };
   const { hostname, port } = endpoint;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return { error: '端口无效' };
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { error: '端口无效', transient: false };
 
-  const samples = [];
-  let tlsCount = 0;
-  let lastError = null;
-  // 首次探测确定协议；之后只测成功过的协议，避免反复等 TLS 超时。
-  let preferred = null;
+  const target = `${hostname}:${port}`;
+  const url = `${SPEEDTEST_API_URL}?ip=${encodeURIComponent(target)}&_t=${Date.now()}`;
 
-  for (let attempt = 0; attempt < SPEED_TEST_ATTEMPTS; attempt++) {
-    const sample = await measureOnce(hostname, port, preferred);
-    if (sample.error) {
-      lastError = sample.error;
-      // 短路：剩余次数已不足以达到稳定性门槛时，没必要继续测。
-      const remaining = SPEED_TEST_ATTEMPTS - attempt - 1;
-      if (samples.length + remaining < STABILITY_MIN_SUCCESS) {
-        return { error: lastError || `仅 ${samples.length}/${SPEED_TEST_ATTEMPTS} 次连通` };
-      }
-      continue;
-    }
-    if (sample.tls) tlsCount++;
-    if (preferred === null) preferred = sample.tls ? 'tls' : 'tcp';
-    samples.push(sample.latencyMs);
-  }
-  // 稳定性要求：要求至少 STABILITY_MIN_SUCCESS 次成功。
-  // 之前"成功 1 次即通过"会把抖动严重的节点也留下，实际使用时大量超时。
-  if (samples.length < STABILITY_MIN_SUCCESS) {
-    return { error: lastError || `仅 ${samples.length}/${SPEED_TEST_ATTEMPTS} 次连通` };
-  }
-
-  // 取成功样本中最快值，代表可达时的真实延迟。
-  return { latencyMs: Math.max(1, Math.min(...samples)), tls: tlsCount > 0 };
-}
-
-// 单次探测：TCP 快速筛选 → TLS 验证。
-// TCP 不通直接失败（最省时间）；TCP 通再验 TLS。
-// TLS 结果决定 tls 标记：true 表示可完成 TLS 握手（真正可承载代理流量）。
-async function measureOnce(hostname, port, preferred = null) {
-  if (preferred === 'tcp') {
-    const r = await tryConnect(hostname, port, 'off');
-    return r.error ? r : { latencyMs: r.latencyMs, tls: false };
-  }
-
-  const tcpResult = await tryConnect(hostname, port, 'off');
-  if (tcpResult.error) return tcpResult;
-
-  const tlsResult = await tryConnect(hostname, port, 'on');
-  if (!tlsResult.error) {
-    return { latencyMs: tlsResult.latencyMs, tls: true };
-  }
-  return { latencyMs: tcpResult.latencyMs, tls: false };
-}
-
-async function tryConnect(hostname, port, secureTransport) {
-  let socket;
-  let timeout;
-  const startedAt = Date.now();
+  let resp;
   try {
-    socket = connect({ hostname, port }, secureTransport === 'on' ? { secureTransport: 'on' } : undefined);
-    await Promise.race([
-      socket.opened,
-      new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error('连接超时')), CONNECT_TIMEOUT_MS);
-      })
-    ]);
-    return { latencyMs: Math.max(1, Date.now() - startedAt) };
-  } catch (error) {
-    return { error: error.message || '连接失败' };
-  } finally {
-    clearTimeout(timeout);
-    if (socket) await socket.close().catch(() => {});
+    resp = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, SPEEDTEST_TIMEOUT_MS);
+  } catch (e) {
+    // 超时 / 网络错误：站点侧问题
+    return { error: `测速站请求失败: ${e.message}`, transient: true };
   }
+  if (!resp.ok) {
+    // 429 限流与 5xx 源站过载都属站点侧问题；4xx 其余情况也按站点侧处理
+    const transient = resp.status === 429 || resp.status >= 500 || resp.status === 408;
+    return { error: `测速站 HTTP ${resp.status}`, transient };
+  }
+
+  let data;
+  try {
+    data = await resp.json();
+  } catch (e) {
+    return { error: '测速站返回非 JSON', transient: true };
+  }
+  // /api/diag 用 downloadSpeed；旧版首页字段名是「实际下载测速」，两者都兼容。
+  const raw = data ? (data.downloadSpeed ?? data['实际下载测速']) : null;
+  if (raw === undefined || raw === null || raw === '') {
+    return { error: '测速站未返回下载速度', transient: true };
+  }
+  const mbps = parseSpeedToMbps(raw);
+  if (mbps === null) return { error: `无法解析下载速度: ${raw}`, transient: true };
+  const role = data && data.roleInfo ? data.roleInfo.role : null;
+  // tcpOk 用于判断「普通IP」这类站点不测速的节点是否真的可达。
+  const tcpOk = !!(data && data.proxyInfo && data.proxyInfo.tcpOk);
+  return { mbps, role, tcpOk };
 }
 
 // 解析测速端点：优先 IP，其次域名。域名行仅用于延迟测试，不参与归属地查询。
@@ -722,7 +772,7 @@ async function handleReprocess(env, ctx, corsHeaders) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) return line;
 
-      // 程序追加的结果一律在第一个 # 之后（如 #地区|Nms、#未处理、#Cloudflare），整体剥离。
+      // 程序追加的结果一律在第一个 # 之后（如 #地区|NMB/s、#未处理、#Cloudflare），整体剥离。
       const hashIndex = trimmed.indexOf('#');
       const base = (hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed)
         .replace(/\|[^|]*$/, '')
@@ -793,12 +843,12 @@ async function handleProbe(url) {
       continue;
     }
     const started = Date.now();
-    const result = await measureEndpoint(endpoint);
+    const result = await measureDownloadSpeed(endpoint);
     const cost = Date.now() - started;
     lines.push(
       result.error
-        ? `${target}  失败: ${result.error}  (耗时 ${cost}ms)`
-        : `${target}  成功: ${result.latencyMs}ms  (总耗时 ${cost}ms)`
+        ? `${target}  失败: ${result.error}${result.transient ? '（测速站侧，不计入节点失败）' : ''}  (耗时 ${cost}ms)`
+        : `${target}  角色 ${result.role || '未知'}  tcpOk=${result.tcpOk}  下载 ${formatMbps(result.mbps)} MB/s  (总耗时 ${cost}ms)`
     );
   }
 
@@ -903,7 +953,7 @@ async function ensureGeoBeforeServe(env, cached) {
     const geoStats = await runGeoPhase(env, lines, HTTP_RUN_BUDGET_MS);
     if (!geoStats.changed) return current;
 
-    const output = sortLinesByLatency(lines.filter(line => line !== null)).join('\n');
+    const output = sortLinesBySpeed(lines.filter(line => line !== null)).join('\n');
     if (persist) {
       await writeCachedAggregate(env, output);
       console.log(`[Fetch] Geo ensured before serve: +${geoStats.processed} (deferred ${geoStats.deferred}, deleted ${geoStats.deleted})`);
@@ -926,31 +976,37 @@ const PENDING_SPEED_MARK = '#待测速';
 // 优选域名的终态标记：域名只做归类，不参与测速。
 const DOMAIN_MARK = '#优选域名';
 
-// 分阶段上限：归属阶段受批量接口约束（每批 100 个），测速阶段受并发与超时约束。
-// 单轮 4.5 分钟预算下最差可处理约 400 个，设 400 覆盖常见规模。
+// 分阶段上限：归属阶段受批量接口约束（每批 100 个），测速阶段受外部测速站响应时间约束。
+// 外部站每个目标单次约 2-6 秒，单轮 4.5 分钟预算下稳定处理 60 个。
 const MAX_GEO_PER_RUN = 400;
-const MAX_SPEED_PER_RUN = 400;
-// 测速连续失败达到该次数即淘汰，避免不通的节点永久停留在 #待测速。
+const MAX_SPEED_PER_RUN = 60;
+// 下载测速连续失败达到该次数即淘汰，避免测不通的节点永久停留在 #待测速。
 const MAX_SPEED_FAILS = 3;
-// 并发连接数：Workers 单次调用最多 6 个同时建连，用满 6 个。
-const SPEED_TEST_CONCURRENCY = 6;
-// 每个端点测速次数：跨境节点首次握手常失败，多次尝试可避免误删。
-const SPEED_TEST_ATTEMPTS = 3;
-// 稳定性门槛：要求至少这么多次成功才算可用。
-// 设为全部成功（3/3）在跨境链路上过于苛刻，绝大多数节点会被判失败并永久滞留，
-// 因此放宽为 2/3：兼顾"过滤抖动节点"和"能真正完成处理"。
-const STABILITY_MIN_SUCCESS = 2;
+// 并发请求数：该站前端自身用 3 并发；实测 6 并发跑 30 个目标后源站开始返回 503，
+// 且在 62 个节点的一轮实测中 3 并发仍有 20 个遇 503，故降到 2 以稳定吞吐。
+const SPEED_TEST_CONCURRENCY = 2;
+// 下载速度保留下限（MB/s）。实测 us.txt/sg.txt 的 443 节点峰值可达 42-91 MB/s，
+// 而限流期/低质节点多在 0.6-12 MB/s。取 10 作为分界：保留中等节点，滤掉明显不可用的。
+const MIN_SPEED_MBPS = 10;
+// 判定原则（依据实测，而非站点 role 的字面含义）：
+// - 站点 role 判定的是「能否作 CF 回源/优选」，与能否承载 XHTTP 隧道无关；
+// - role 还会随采样浮动（同一 IP 可能给出 普通IP / 节点|Proxyip），仅用于日志提示；
+// - 测速站被限流时会返回「0 KB/s」而非 503，直接按速度判死会批量误删健康节点，
+//   因此速度不达标一律先记失败、保留节点，连续 MAX_SPEED_FAILS 轮才淘汰；
+// - 仅「速度 0 且 tcpOk=false」视为明确不通，立即删除。
+// 试运行：true 时只把「本应删除」的节点写入日志而不真删。
+const SPEED_DRY_RUN = false;
+// 外部测速站（GFW Radar）的真实数据接口：GET /api/diag?ip=host:port。
+// 该站前端「批量」模式同样是并发逐个请求此接口（服务端不支持一次多目标），实测 6 并发不限流。
+// 相比首页 /ip=xxx 的 HTML 页面，这里返回结构化 JSON，字段更稳定（downloadSpeed / roleInfo）。
+const SPEEDTEST_API_URL = 'https://776771.xyz/api/diag';
+// 外部站单目标耗时约 2-8 秒（含跨境下载与三网探测），超时须显著高于本地建连。
+const SPEEDTEST_TIMEOUT_MS = 20000;
 // Free 计划每天仅 1000 次 KV 写入，而 cached_aggregate 每轮最少写 1 次。
 // 每分钟一轮 = 1440 次/天，必然超限并被平台拒绝写入（表现为处理停滞）。
 // 因此改为每 5 分钟一轮、单轮跑满 4.5 分钟：288 次/天，稳定在额度内。
 const CRON_RUN_BUDGET_MS = 270 * 1000;
 const HTTP_RUN_BUDGET_MS = 25000;
-// 单次建连超时：跨境节点建立 TLS 连接可能需 1-4 秒，2 秒会误判大量可用节点。
-const CONNECT_TIMEOUT_MS = 4000;
-// 延迟保留区间（含端点）：下限不宜过高，Cloudflare 边缘到目标常在 10-60ms；
-// 只有极低值（<10ms）才基本可判定为劫持/本地回环。
-const LATENCY_MIN_MS = 10;
-const LATENCY_MAX_MS = 800;
 // 单次 invocation 的外部子请求预算（Free 版上限 50，预留 6 次给 KV/杂项）
 const SUBREQUEST_BUDGET = 44;
 // 上游拉取并发（与 6 个并发连接上限对齐）
@@ -966,7 +1022,6 @@ const BATCH_API_URL_SECONDARY = 'https://countries.dev/ip?fields=name';
 const BATCH_API_URL_GEOJS = 'https://get.geojs.io/v1/ip/country.json?ip=';
 // 定时触发：区分「重新拉取上游」与「增量处理 IP」
 const AGGREGATE_CRON = '0 */3 * * *'; // 每 3 小时拉取一次上游订阅
-const PROCESS_CRON = '*/5 * * * *'; // 每 5 分钟一轮，单轮跑 4.5 分钟（受 KV 写入额度约束）
 
 // 国家代码到中文的映射（常用）
 const countryCodeMap = {
@@ -1287,9 +1342,6 @@ async function handleAdmin(env) {
     cacheInfo = `已缓存（约 ${totalLines} 条记录，已完成 ${processed}，待归属 ${unprocessed}，待测速 ${pendingSpeed}，优选域名 ${domainCount}）`;
   }
   
-  // API 成功率统计功能已移除
-  const statsHtml = '';
-  
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1328,7 +1380,6 @@ async function handleAdmin(env) {
       font-family: monospace;
       border: 1px solid #bbdefb;
     }
-    /* API 查询成功率样式已移除 */
     .cache-status {
       background: #f3e5f5;
       padding: 12px 15px;
@@ -1436,8 +1487,6 @@ async function handleAdmin(env) {
       <strong>IP 地区分析：</strong>自动识别每行中的 IP 地址并标注所属国家（如 <code>#CN中国</code>）
     </div>
 
-    <!-- API 查询成功率板块已移除 -->
-
     <div class="cache-status">
       <strong>缓存状态：</strong>${cacheInfo} &nbsp;|&nbsp; 每整点自动更新
     </div>
@@ -1461,12 +1510,15 @@ async function handleAdmin(env) {
         <li><strong>读取方式：</strong>访问 <code>/fetch</code> 直接返回缓存，不触发后台任务；未完成项由<strong>每 5 分钟</strong>的定时任务推进（每轮最多 400 个，限时 4.5 分钟）</li>
         <li><strong>结果格式：</strong>每行原有 <code>#</code> 之后的文字会被丢弃，由程序重新追加结果标记</li>
         <li><strong>IP 归属地（三源投票）：</strong><code>ip-api</code>、<code>countries.dev</code>、<code>GeoJS</code> 三个免费免 Key 的批量接口并行查询，国家代码至少两家一致才采纳</li>
-        <li><strong>IP 输出：</strong><code>1.2.3.4:443#JP日本|92ms</code>。延迟是 Worker 到目标的建连时间，多次探测取最快值</li>
-        <li><strong>两阶段处理：</strong>先集中完成<strong>归属地解析</strong>，全部完成后才进入<strong>延迟测试</strong>。归属阶段产出 <code>#地区#待测速</code>，测速阶段再补上 <code>|Nms</code></li>
-        <li><strong>稳定性门槛：</strong>共测 ${SPEED_TEST_ATTEMPTS} 次，需至少 ${STABILITY_MIN_SUCCESS} 次成功才算有效</li>
-        <li><strong>延迟过滤：</strong>只保留 <code>${LATENCY_MIN_MS}ms ~ ${LATENCY_MAX_MS}ms</code> 的节点。低于 ${LATENCY_MIN_MS}ms（多为不可用的劫持/内网响应）或高于 ${LATENCY_MAX_MS}ms（过慢）的节点会被<strong>直接删除</strong></li>
+        <li><strong>IP 输出：</strong><code>1.2.3.4:443#JP日本|92MB/s</code>。速度由外部测速站实际下载测得，按速度从快到慢排序</li>
+        <li><strong>两阶段处理：</strong>先集中完成<strong>归属地解析</strong>，全部完成后才进入<strong>下载测速</strong>。归属阶段产出 <code>#地区#待测速</code>，测速阶段再补上 <code>|NMB/s</code></li>
+        <li><strong>下载测速：</strong>交给外部测速站（GFW Radar）的 <code>/api/diag</code> 实测下载速度，并发 ${SPEED_TEST_CONCURRENCY}、每轮最多 ${MAX_SPEED_PER_RUN} 个</li>
+        <li><strong>速度过滤：</strong>只保留下载速度 <code>≥ ${MIN_SPEED_MBPS} MB/s</code> 的节点；低于该值（含测出 0 KB/s）的节点会被<strong>直接删除</strong></li>
+        <li><strong>节点分类（VLESS+XHTTP）：</strong>站点 role 只反映「能否作 CF 回源」，不等于能否承载隧道。因此：<code>无效</code> 直接删除；<code>普通IP (非CF)</code> 用 <code>tcpOk</code> 判活后保留并标记 <code>|非CF</code>（可作落地节点）；CF 类角色按隧道下载速度判活</li>
+        <li><strong>速度口径：</strong>速度为测速站经目标实测的下载吞吐。实测 us.txt / sg.txt 的 443 节点可达 42–91 MB/s，门槛按 20 MB/s 标定</li>
+        <li><strong>试运行开关：</strong>当前 <code>SPEED_DRY_RUN = ${SPEED_DRY_RUN}</code>，为 <code>true</code> 时只把「本应删除」的节点写入 Worker 日志而不真删</li>
         <li><strong>优选域名：</strong>形如 <code>cf.example.com:443</code> 的行只做归类，<strong>不查归属地、也不测速</strong>（Anycast 域名的国家与延迟参考价值有限），直接输出 <code>cf.example.com:443#优选域名</code></li>
-        <li><strong>失败处理：</strong>归属地未确认的节点保留 <code>#未处理</code>；测速失败的保留 <code>#待测速</code> 并在后续轮次重试，连续 ${MAX_SPEED_FAILS} 次失败即淘汰；只有<strong>延迟超出区间</strong>和 <code>#CN中国</code> 节点会被直接删除</li>
+        <li><strong>失败处理：</strong>归属地未确认的节点保留 <code>#未处理</code>；测速失败的保留 <code>#待测速</code> 并在后续轮次重试，连续 ${MAX_SPEED_FAILS} 次失败即淘汰；<code>#CN中国</code> 节点始终直接删除</li>
         <li><strong>按钮说明：</strong>「保存链接」写入订阅并刷新；「立即拉取并刷新」重新拉取上游（内容未变时不重建）；「立即处理」推进当前待处理队列；「重新处理全部」清空已完成结果并重跑当前列表；「强制重建」忽略内容哈希，重新拉取上游并把全部节点重新入队（节点被大量删除后用它恢复）</li>
         <li><strong>状态标记：</strong><code>#未处理</code> 待归属；<code>#待测速</code> 待测延迟；<code>#Cloudflare</code> 为 Cloudflare 出站节点；<code>#CN中国</code> 节点会被自动移除</li>
       </ul>

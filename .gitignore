@@ -1,3 +1,6 @@
 ﻿# 本地调试产生的临时文件
 *.txt
 *.html
+
+# wrangler 本地缓存与模拟状态（含账号 ID、本地 KV 数据）
+.wrangler/
