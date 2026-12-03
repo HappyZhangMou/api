@@ -493,6 +493,7 @@ async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
 
   const speedCache = new Map();
   const targets = [];
+  const skipped = [];   // 已有历史最优且达标，无需再测
   for (let i = 0; i < lines.length; i++) {
     if (targets.length >= MAX_SPEED_PER_RUN) break;
     const line = lines[i];
@@ -504,9 +505,22 @@ async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
       stats.deleted++;
       continue;
     }
-    targets.push({ index: i, line: content, endpoint, key: `${endpoint.hostname}:${endpoint.port}` });
+    const key = `${endpoint.hostname}:${endpoint.port}`;
+    // 已有历史最优且达标：直接标记完成，不再重复请求测速站，
+    // 避免每轮重复测同一批节点导致子请求浪费和 503。
+    const best = Number(bestSpeeds[key]) || 0;
+    if (best >= MIN_SPEED_MBPS) {
+      lines[i] = `${content}|${formatMbps(best)}MB/s(历史最优)`;
+      stats.processed++;
+      skipped.push(key);
+      continue;
+    }
+    targets.push({ index: i, line: content, endpoint, key });
   }
 
+  if (skipped.length > 0) {
+    console.log(`[Speed] 跳过 ${skipped.length} 个已达标节点（历史最优）`);
+  }
   if (targets.length === 0) return stats;
 
   function getSpeed(key, endpoint) {
@@ -996,12 +1010,12 @@ const PENDING_SPEED_MARK = '#待测速';
 // 分阶段上限：归属阶段受批量接口约束（每批 100 个），测速阶段受外部测速站响应时间约束。
 // 外部站每个目标单次约 2-6 秒，单轮 4.5 分钟预算下稳定处理 60 个。
 const MAX_GEO_PER_RUN = 400;
-const MAX_SPEED_PER_RUN = 60;
+const MAX_SPEED_PER_RUN = 45;       // 从 60 降到 45，留子请求余量
 // 下载测速连续失败达到该次数即淘汰，避免测不通的节点永久停留在 #待测速。
 const MAX_SPEED_FAILS = 3;
 // 并发请求数：该站前端自身用 3 并发；实测 6 并发跑 30 个目标后源站开始返回 503，
 // 且在 62 个节点的一轮实测中 3 并发仍有 20 个遇 503，故降到 2 以稳定吞吐。
-const SPEED_TEST_CONCURRENCY = 2;
+const SPEED_TEST_CONCURRENCY = 3;
 // 下载速度保留下限（MB/s）。实测 us.txt/sg.txt 的 443 节点峰值可达 42-91 MB/s，
 // 而限流期/低质节点多在 0.6-12 MB/s。取 20 作为分界，只保留高速节点。
 const MIN_SPEED_MBPS = 20;
