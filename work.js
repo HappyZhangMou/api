@@ -987,7 +987,7 @@ const MAX_SPEED_FAILS = 3;
 const SPEED_TEST_CONCURRENCY = 2;
 // 下载速度保留下限（MB/s）。实测 us.txt/sg.txt 的 443 节点峰值可达 42-91 MB/s，
 // 而限流期/低质节点多在 0.6-12 MB/s。取 10 作为分界：保留中等节点，滤掉明显不可用的。
-const MIN_SPEED_MBPS = 10;
+const MIN_SPEED_MBPS = 20;
 // 判定原则（依据实测，而非站点 role 的字面含义）：
 // - 站点 role 判定的是「能否作 CF 回源/优选」，与能否承载 XHTTP 隧道无关；
 // - role 还会随采样浮动（同一 IP 可能给出 普通IP / 节点|Proxyip），仅用于日志提示；
