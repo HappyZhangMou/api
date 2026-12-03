@@ -15,10 +15,13 @@ export default {
   async scheduled(event, env, ctx) {
     try {
       if (event.cron === AGGREGATE_CRON) {
-        // 每 3 小时：拉取上游并增量合并（保留已处理结果），后台处理一批 IP
+        // 每 3 小时：拉取上游并增量合并（保留已处理结果），然后立即尝试归属。
+        // 归属给 5 秒预算，跑不完就留给下一个 */5 cron 继续，避免单 invocation 超时。
         console.log('[Scheduled] Aggregation started at', new Date().toISOString());
         await aggregateLinks(env);
-        console.log('[Scheduled] Aggregation completed.');
+        console.log('[Scheduled] Aggregation completed, starting geo phase.');
+        await processIpQueue(env, 5000);
+        console.log('[Scheduled] Geo phase done.');
       } else {
         // 处理节点：cron 触发允许 15 分钟，这里用满 10 分钟以提高单轮吞吐。
         await processIpQueue(env, CRON_RUN_BUDGET_MS);
@@ -412,16 +415,31 @@ async function runGeoPhase(env, lines, timeBudgetMs) {
       console.warn('[IP API] lookup cooling down after total failure; skip this round.');
       return stats;
     }
-    // 连续多轮无法达成多数票时，降级接受单源结果，打破永久 #未处理 的僵局。
-    const lookup = await resolveIpLocations(uniqueIps, geoFailRounds >= GEO_FAIL_FALLBACK_ROUNDS);
-    resolved = lookup.resolved;
-    if (lookup.status !== 'ok') {
-      console.warn(`[IP API] batch lookup status: ${lookup.status}; unresolved kept pending.`);
+    // 分批查询：每批 100 个 IP、约 5 秒。按时间预算决定本轮跑几批，
+    // 聚合后紧接的归属只有 5 秒预算，跑 1 批就停，其余留给下一轮。
+    const batches = [];
+    for (let i = 0; i < uniqueIps.length; i += BATCH_MAX_IPS) {
+      batches.push(uniqueIps.slice(i, i + BATCH_MAX_IPS));
+    }
+    let batchIndex = 0;
+    let status = 'ok';
+    for (const batch of batches) {
+      if (Date.now() - startedAt > timeBudgetMs) {
+        console.warn(`[IP API] 时间预算耗尽，已处理 ${batchIndex}/${batches.length} 批，剩余留给下一轮`);
+        break;
+      }
+      const lookup = await resolveIpLocations(batch, geoFailRounds >= GEO_FAIL_FALLBACK_ROUNDS);
+      for (const [k, v] of lookup.resolved) resolved.set(k, v);
+      if (lookup.status !== 'ok') status = lookup.status;
+      batchIndex++;
+    }
+    if (status !== 'ok') {
+      console.warn(`[IP API] batch lookup status: ${status}; unresolved kept pending.`);
     }
     // 本轮有 IP 行参与查询但一个都没解析出来，记为一轮失败；全部解析则清零。
-    if (lookup.resolved.size === 0) {
+    if (resolved.size === 0 && batchIndex > 0) {
       noteGeoLookupFailure();
-    } else {
+    } else if (resolved.size > 0) {
       resetGeoLookupFailures();
     }
   }
