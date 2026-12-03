@@ -165,6 +165,7 @@ async function aggregateLinks(env) {
   const seen = new Set();
   const allLines = [];
   let successCount = 0;
+  let domainSkipped = 0;
   const errors = [];
 
   // 1. 并行拉取上游链接（受并发与子请求预算限制）
@@ -201,7 +202,15 @@ async function aggregateLinks(env) {
       const idx = line.indexOf('#');
       const processed = idx >= 0 ? line.substring(0, idx).trim() : line.trim();
 
-      if (processed && !seen.has(processed)) {
+      if (!processed) continue;
+      // 只保留 IP:端口，剔除优选域名（形如 cf.example.com:443）。
+      // 域名是 Anycast 入口，其"国家"和"延迟"对客户端选点无参考价值，直接丢弃。
+      const endpoint = parseEndpoint(processed);
+      if (!endpoint || !isIpHostname(endpoint.hostname)) {
+        domainSkipped++;
+        continue;
+      }
+      if (!seen.has(processed)) {
         seen.add(processed);
         allLines.push(processed);
       }
@@ -221,11 +230,14 @@ async function aggregateLinks(env) {
   ]);
   if (oldCached && oldHash === upstreamHash) return oldCached;
 
-  // IP 与优选域名都要测速：只要能被解析成测速端点，就进入待处理队列。
-  const markedLines = allLines.map(line => parseEndpoint(line) ? `${line}#未处理` : line);
+  // 此处 allLines 已只含 IP:端口，直接进入待测速队列。
+  const markedLines = allLines.map(line => `${line}#未处理`);
 
   // 3. 组装初始输出并立即写入缓存
   let output = markedLines.join('\n');
+  if (domainSkipped > 0) {
+    console.log(`[Aggregate] 已剔除 ${domainSkipped} 个优选域名（仅保留 IP）`);
+  }
   if (errors.length > 0) {
     output += '\n\n' + errors.join('\n');
   }
@@ -420,13 +432,6 @@ async function runGeoPhase(env, lines, timeBudgetMs) {
       continue; // 保持 #未处理
     }
 
-    // 域名行：无需归属，也无需测速，直接标记为终态优选域名
-    if (!item.ip) {
-      lines[item.index] = `${item.line}${DOMAIN_MARK}`;
-      stats.processed++;
-      stats.changed = true;
-      continue;
-    }
 
     const clean = getCleanIp(item.ip);
     const result = resolved.get(clean);
@@ -711,6 +716,13 @@ function parseEndpoint(line) {
     return { hostname: ipv4[1], port: normalizePort(ipv4[2]) };
   }
 
+  // 无方括号的裸 IPv6（如 2606:4700::1），需在域名分支之前匹配，
+  // 否则会被域名正则漏掉而整行丢弃。
+  const bareIpv6 = line.match(/^([0-9a-fA-F:]+)$/);
+  if (bareIpv6 && bareIpv6[1].includes(':') && isValidIPv6(bareIpv6[1])) {
+    return { hostname: bareIpv6[1], port: normalizePort() };
+  }
+
   const host = line.match(/^([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+)(?::(\d+))?$/);
   if (host) {
     return { hostname: host[1].toLowerCase(), port: normalizePort(host[2]) };
@@ -722,6 +734,13 @@ function parseEndpoint(line) {
 function normalizePort(value) {
   const port = Number(value || 443);
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 0;
+}
+
+// 判断 hostname 是否为 IP 字面量（IPv4 / IPv6），用于剔除优选域名。
+function isIpHostname(hostname) {
+  if (!hostname) return false;
+  if (hostname.includes(':')) return isValidIPv6(hostname);
+  return isValidIPv4(hostname);
 }
 
 // 管理端：强制触发后台处理（用于排查和即时处理）
@@ -971,10 +990,8 @@ async function ensureGeoBeforeServe(env, cached) {
 // ==================== IP 查询相关（保持原有逻辑） ====================
 
 const BATCH_MAX_IPS = 100;
-// 两阶段处理的中间标记：归属已确定、等待延迟测试。
+// 两阶段处理的中间标记：归属已确定、等待下载测速。
 const PENDING_SPEED_MARK = '#待测速';
-// 优选域名的终态标记：域名只做归类，不参与测速。
-const DOMAIN_MARK = '#优选域名';
 
 // 分阶段上限：归属阶段受批量接口约束（每批 100 个），测速阶段受外部测速站响应时间约束。
 // 外部站每个目标单次约 2-6 秒，单轮 4.5 分钟预算下稳定处理 60 个。
@@ -986,7 +1003,7 @@ const MAX_SPEED_FAILS = 3;
 // 且在 62 个节点的一轮实测中 3 并发仍有 20 个遇 503，故降到 2 以稳定吞吐。
 const SPEED_TEST_CONCURRENCY = 2;
 // 下载速度保留下限（MB/s）。实测 us.txt/sg.txt 的 443 节点峰值可达 42-91 MB/s，
-// 而限流期/低质节点多在 0.6-12 MB/s。取 10 作为分界：保留中等节点，滤掉明显不可用的。
+// 而限流期/低质节点多在 0.6-12 MB/s。取 20 作为分界，只保留高速节点。
 const MIN_SPEED_MBPS = 20;
 // 判定原则（依据实测，而非站点 role 的字面含义）：
 // - 站点 role 判定的是「能否作 CF 回源/优选」，与能否承载 XHTTP 隧道无关；
@@ -1327,7 +1344,6 @@ async function handleAdmin(env) {
     let totalLines = 0;
     let unprocessed = 0;
     let pendingSpeed = 0;
-    let domainCount = 0;
 
     for (const line of allLines) {
       const trimmed = line.trim();
@@ -1335,11 +1351,10 @@ async function handleAdmin(env) {
       totalLines++;
       if (trimmed.endsWith('#未处理')) unprocessed++;
       else if (trimmed.endsWith(PENDING_SPEED_MARK)) pendingSpeed++;
-      else if (trimmed.endsWith(DOMAIN_MARK)) domainCount++;
     }
 
     const processed = totalLines - unprocessed - pendingSpeed;
-    cacheInfo = `已缓存（约 ${totalLines} 条记录，已完成 ${processed}，待归属 ${unprocessed}，待测速 ${pendingSpeed}，优选域名 ${domainCount}）`;
+    cacheInfo = `已缓存（约 ${totalLines} 条记录，已完成 ${processed}，待归属 ${unprocessed}，待测速 ${pendingSpeed}）`;
   }
   
   const html = `<!DOCTYPE html>
@@ -1517,10 +1532,10 @@ async function handleAdmin(env) {
         <li><strong>节点分类（VLESS+XHTTP）：</strong>站点 role 只反映「能否作 CF 回源」，不等于能否承载隧道。因此：<code>无效</code> 直接删除；<code>普通IP (非CF)</code> 用 <code>tcpOk</code> 判活后保留并标记 <code>|非CF</code>（可作落地节点）；CF 类角色按隧道下载速度判活</li>
         <li><strong>速度口径：</strong>速度为测速站经目标实测的下载吞吐。实测 us.txt / sg.txt 的 443 节点可达 42–91 MB/s，门槛按 20 MB/s 标定</li>
         <li><strong>试运行开关：</strong>当前 <code>SPEED_DRY_RUN = ${SPEED_DRY_RUN}</code>，为 <code>true</code> 时只把「本应删除」的节点写入 Worker 日志而不真删</li>
-        <li><strong>优选域名：</strong>形如 <code>cf.example.com:443</code> 的行只做归类，<strong>不查归属地、也不测速</strong>（Anycast 域名的国家与延迟参考价值有限），直接输出 <code>cf.example.com:443#优选域名</code></li>
+        <li><strong>优选域名剔除：</strong>上游中形如 <code>cf.example.com:443</code> 的域名行会被<strong>直接丢弃</strong>，只保留 <code>IP:端口</code> 形式的真实节点（Anycast 域名的国家与速度对客户端选点无参考价值）</li>
         <li><strong>失败处理：</strong>归属地未确认的节点保留 <code>#未处理</code>；测速失败的保留 <code>#待测速</code> 并在后续轮次重试，连续 ${MAX_SPEED_FAILS} 次失败即淘汰；<code>#CN中国</code> 节点始终直接删除</li>
         <li><strong>按钮说明：</strong>「保存链接」写入订阅并刷新；「立即拉取并刷新」重新拉取上游（内容未变时不重建）；「立即处理」推进当前待处理队列；「重新处理全部」清空已完成结果并重跑当前列表；「强制重建」忽略内容哈希，重新拉取上游并把全部节点重新入队（节点被大量删除后用它恢复）</li>
-        <li><strong>状态标记：</strong><code>#未处理</code> 待归属；<code>#待测速</code> 待测延迟；<code>#Cloudflare</code> 为 Cloudflare 出站节点；<code>#CN中国</code> 节点会被自动移除</li>
+        <li><strong>状态标记：</strong><code>#未处理</code> 待归属；<code>#待测速</code> 待下载测速；<code>#Cloudflare</code> 为 Cloudflare 出站节点；<code>#CN中国</code> 节点会被自动移除</li>
       </ul>
     </div>
   </div>
