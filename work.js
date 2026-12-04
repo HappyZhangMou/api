@@ -257,13 +257,15 @@ const MIN_WRITE_INTERVAL_MS = 1200;
 let lastWriteAt = 0;
 let pendingWrite = Promise.resolve();
 
-async function writeCachedAggregate(env, output, ttl = 60 * 60 * 3) {
+// cached_aggregate 永久有效，不设 TTL。由 */5 cron 保证内容更新，
+// 避免 3 小时过期后触发 aggregateLinks 重复拉取和重复写入。
+async function writeCachedAggregate(env, output) {
   // 串行化 + 最小间隔，满足 KV 同 key 1 次/秒的限制。
   const run = async () => {
     const wait = MIN_WRITE_INTERVAL_MS - (Date.now() - lastWriteAt);
     if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
     try {
-      await env.LINKS_KV.put('cached_aggregate', output, { expirationTtl: ttl });
+      await env.LINKS_KV.put('cached_aggregate', output);
       lastWriteAt = Date.now();
       return lastWriteAt;
     } catch (e) {
@@ -339,7 +341,7 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
         speedStats = await runSpeedPhase(lines, timeBudgetMs, bestSpeeds);
         // 仅在纪录有更新时写回，控制 KV 写入量（Free 计划 1000 次/天）
         if (JSON.stringify(bestSpeeds) !== previousBest) {
-          await env.LINKS_KV.put('best_speeds', JSON.stringify(bestSpeeds), { expirationTtl: 60 * 60 * 24 * 7 });
+          await env.LINKS_KV.put('best_speeds', JSON.stringify(bestSpeeds), { expirationTtl: 60 * 60 * 24 * 30 });
           console.log('[Speed] 历史最优速度已更新');
         }
         // 处理成功、淘汰、以及失败重写（deferred）都算变更，需写回；
@@ -1070,7 +1072,7 @@ const BATCH_API_URL = 'http://ip-api.com/batch';
 const BATCH_API_URL_SECONDARY = 'https://countries.dev/ip?fields=name';
 const BATCH_API_URL_GEOJS = 'https://get.geojs.io/v1/ip/country.json?ip=';
 // 定时触发：区分「重新拉取上游」与「增量处理 IP」
-const AGGREGATE_CRON = '0 */3 * * *'; // 每 3 小时拉取一次上游订阅
+const AGGREGATE_CRON = '0 */8 * * *'; // 每 8 小时拉取一次上游订阅
 
 // 国家代码到中文的映射（常用）
 const countryCodeMap = {
