@@ -10,7 +10,7 @@ custom_domain = true
 
 [triggers]
 # 每 5 分钟处理一轮（单轮跑 4.5 分钟，控制在 KV 每日写入额度内）；每 8 小时重新拉取上游
-crons = ["*/5 * * * *", "0 */8 * * *"]
+crons = ["*/2 * * * *", "0 */8 * * *"]
 
 [[kv_namespaces]]
 binding = "LINKS_KV"
