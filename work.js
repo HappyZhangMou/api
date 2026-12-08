@@ -312,8 +312,16 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
         const m = line.match(/\|(\d+(?:\.\d+)?)MB\/s/);
         return m && Number(m[1]) < MIN_SPEED_MBPS;
       });
+    // 过期节点也需要进入流程复测，否则成品会永久停留在旧速度
+    const hasExpired = preview
+      .split('\n')
+      .some(line => {
+        if (!line.includes('|')) return false;
+        const ts = Number((line.match(/@(\d{13})/) || [])[1]) || 0;
+        return Date.now() - ts > SPEED_RESULT_TTL_MS;
+      });
     const previewSorted = sortLinesBySpeed(preview.split('\n')).join('\n');
-    if (!hasPending && !hasBelowThreshold && previewSorted === preview) return;
+    if (!hasPending && !hasBelowThreshold && !hasExpired && previewSorted === preview) return;
 
     // 实例内锁：防止同一实例的 cron / 手动入口并发处理
     if (!tryAcquireLock()) {
@@ -343,31 +351,41 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
         console.log(`[Speed] 按 ${MIN_SPEED_MBPS}MB/s 门槛剔除 ${prunedCount} 个已测速低分节点`);
       }
 
+      // 过期复测：速度数据超过有效期后重新排队，避免永久停留在旧峰值。
+      // 老数据（无 @ts 标记）视为已过期，统一补一轮复测。
+      let expiredCount = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line || !line.includes('|')) continue;
+        if (!line.includes(PENDING_SPEED_MARK)) {
+          const ts = Number((line.match(/@(\d{13})/) || [])[1]) || 0;
+          if (Date.now() - ts > SPEED_RESULT_TTL_MS) {
+            const base = line
+              .replace(/\|[^|]*$/, '')   // 去掉末尾的速度及时间戳
+              .trim();
+            if (parseEndpoint(base)) {
+              lines[i] = `${base}${PENDING_SPEED_MARK}`;
+              expiredCount++;
+            }
+          }
+        }
+      }
+      if (expiredCount > 0) {
+        console.log(`[Speed] ${expiredCount} 个节点测速结果已过期，重新排队`);
+      }
+
       // 阶段一：归属地解析（优先）。本轮只要做了归属，就不再测速，
       // 严格保证"先完成归属、再抽空测速"，避免测速挤占归属的时间预算。
       const geoStats = await runGeoPhase(env, lines, timeBudgetMs);
-      let changed = geoStats.changed || prunedCount > 0;
+      let changed = geoStats.changed || prunedCount > 0 || expiredCount > 0;
 
       // 阶段二：下载测速。仅当本轮没有可做的归属工作、且归属已全部完成时才进行。
       let speedStats = { processed: 0, deleted: 0, deferred: 0 };
       const geoStillPending = lines.some(line => line && line.endsWith('#未处理'));
       if (geoStats.processed === 0 && !geoStillPending) {
-        // 读取历史最优速度：测速站自身负载会让同一节点在 0.2-91 MB/s 间剧烈波动，
-        // 单轮结果不足以判定质量，故按「历史最高」评估，避免限流低谷期误删。
-        let bestSpeeds = {};
-        try {
-          const rawBest = await env.LINKS_KV.get('best_speeds');
-          if (rawBest) bestSpeeds = JSON.parse(rawBest);
-        } catch (e) {
-          console.warn('[Speed] best_speeds 解析失败，按空表处理:', e.message);
-        }
-        const previousBest = JSON.stringify(bestSpeeds);
-        speedStats = await runSpeedPhase(lines, timeBudgetMs, bestSpeeds);
-        // 仅在纪录有更新时写回，控制 KV 写入量（Free 计划 1000 次/天）
-        if (JSON.stringify(bestSpeeds) !== previousBest) {
-          await env.LINKS_KV.put('best_speeds', JSON.stringify(bestSpeeds), { expirationTtl: 60 * 60 * 24 * 30 });
-          console.log('[Speed] 历史最优速度已更新');
-        }
+        // 直接以本轮实测速度判定，不再使用历史最优。
+        // 站点故障由 transient 分支 + 站点异常检测 + 失败计数三重保护兜底。
+        speedStats = await runSpeedPhase(lines, timeBudgetMs);
         // 处理成功、淘汰、以及失败重写（deferred）都算变更，需写回；
         // 否则本轮无写入，节点会永远停留在同一状态。
         changed = changed || speedStats.processed > 0 || speedStats.deleted > 0 || speedStats.deferred > 0;
@@ -535,6 +553,8 @@ function resetGeoLookupFailures() {
 //   - 503 响应仅 0.8-1 秒（快速拒绝），说明是明确配额制而非慢查询
 // 因此改为串行 + 最小间隔，并在遇到 503 时立刻熔断，避免浪费配额。
 const SPEED_REQUEST_INTERVAL_MS = 1500;
+// 测速结果有效期：超过此时间的成品节点会重新排队复测，保证速度数据实时性
+const SPEED_RESULT_TTL_MS = 30 * 60 * 1000;
 let speedCircuitOpenUntil = 0;      // 熔断器：此时间点前不再请求测速站
 const SPEED_CIRCUIT_COOLDOWN_MS = 45 * 1000;
 
@@ -551,40 +571,31 @@ function resetSpeedCircuit() {
   speedCircuitOpenUntil = 0;
 }
 
-// 单个节点的测速结果判定。站点 role 仅用于日志提示，判定一律以实测速度为准。
-//
-// 关键：测速站被限流/过载时会返回「0 KB/s」而不是 503，且同一节点在限流期
-// 与空闲期的速度可能相差数十倍。因此采用「历史最优」判定：
-// 本轮得分若刷新纪录则记入 bestSpeeds，淘汰依据是历史最高分而非本轮瞬时值。
-function evaluateSpeed(item, speed, bestSpeeds) {
+// 单个节点的测速结果判定，直接使用本轮实测速度。
+// 不再使用历史最优：那会让速度标注长期停留在过期峰值，使门槛语义失效。
+// 站点 role 仅用于日志提示，不参与判定。
+function evaluateSpeed(item, speed) {
   if (speed.error) return { failed: true, transient: !!speed.transient, why: speed.error };
 
-  const knownBest = Number(bestSpeeds[item.key]) || 0;
-  const score = Math.max(speed.mbps, knownBest);
-  if (speed.mbps > knownBest) {
-    bestSpeeds[item.key] = speed.mbps;
+  if (speed.mbps >= MIN_SPEED_MBPS) {
+    // 附带测速时间戳，用于过期复测，避免速度数据长期停留在旧值
+    return { line: `${item.line}|${formatMbps(speed.mbps)}MB/s@${Date.now()}`, speed, score: speed.mbps };
   }
-
-  if (score >= MIN_SPEED_MBPS) {
-    const note = speed.mbps < knownBest ? `${formatMbps(score)}MB/s(历史最优)` : `${formatMbps(score)}MB/s`;
-    return { line: `${item.line}|${note}`, speed, score };
+  // 速度 0 且 TCP 不通：可判定为不可用
+  if (speed.mbps <= 0 && !speed.tcpOk) {
+    return { deleted: true, why: `TCP 不通（role=${speed.role || '未知'}）`, speed };
   }
-  // 历史最高仍为 0 且 TCP 不通：可判定为不可用
-  if (score <= 0 && !speed.tcpOk) {
-    return { deleted: true, why: `TCP 不通且从未测出速度（role=${speed.role || '未知'}）`, speed };
-  }
-  // 其余（含限流期的 0 速度、以及历史最优仍低于门槛）：交给失败计数
+  // 速度偏低或测不出速度：交给失败计数，连续 MAX_SPEED_FAILS 轮才淘汰
   return {
     failed: true,
-    why: score <= 0 ? `速度 0（role=${speed.role || '未知'}）` : `历史最优 ${formatMbps(score)}MB/s < ${MIN_SPEED_MBPS}`,
+    why: speed.mbps <= 0 ? `速度 0（role=${speed.role || '未知'}）` : `速度 ${formatMbps(speed.mbps)}MB/s < ${MIN_SPEED_MBPS}`,
     speed
   };
 }
 
 // 阶段二：对已归属的节点做下载测速，写回 #地区|NMB/s。
-// bestSpeeds 为跨轮次的历史最优速度表（key=host:port），用于穿越测速站限流低谷：
-// 测速站自身负载会让同一节点在 0.2-91 MB/s 间剧烈波动，单轮结果不足以判定质量。
-async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
+// 直接使用本轮实测速度，不再维护历史最优表，也不再跳过已达标节点。
+async function runSpeedPhase(lines, timeBudgetMs) {
   const stats = { processed: 0, deferred: 0, deleted: 0 };
   const startedAt = Date.now();
 
@@ -596,7 +607,6 @@ async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
 
   const speedCache = new Map();
   const targets = [];
-  const skipped = [];   // 已有历史最优且达标，无需再测
   for (let i = 0; i < lines.length; i++) {
     if (targets.length >= MAX_SPEED_PER_RUN) break;
     const line = lines[i];
@@ -609,21 +619,9 @@ async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
       continue;
     }
     const key = `${endpoint.hostname}:${endpoint.port}`;
-    // 已有历史最优且达标：直接标记完成，不再重复请求测速站，
-    // 避免每轮重复测同一批节点导致子请求浪费和 503。
-    const best = Number(bestSpeeds[key]) || 0;
-    if (best >= MIN_SPEED_MBPS) {
-      lines[i] = `${content}|${formatMbps(best)}MB/s(历史最优)`;
-      stats.processed++;
-      skipped.push(key);
-      continue;
-    }
     targets.push({ index: i, line: content, endpoint, key });
   }
 
-  if (skipped.length > 0) {
-    console.log(`[Speed] 跳过 ${skipped.length} 个已达标节点（历史最优）`);
-  }
   if (targets.length === 0) return stats;
 
   function getSpeed(key, endpoint) {
@@ -647,7 +645,7 @@ async function runSpeedPhase(lines, timeBudgetMs, bestSpeeds = {}) {
       results.push({ deferred: true });
       continue;
     }
-    results.push(evaluateSpeed(item, speed, bestSpeeds));
+    results.push(evaluateSpeed(item, speed));
     await new Promise(resolve => setTimeout(resolve, SPEED_REQUEST_INTERVAL_MS));
   }
 
