@@ -760,6 +760,35 @@ function sortLinesBySpeed(lines) {
     .map(item => item.line);
 }
 
+// 下游输出过滤：只输出已测速的成品节点。
+// 待处理节点（#未处理 / #待测速）仍保留在缓存里由 cron 继续处理，
+// 但不输出给下游，避免客户端拿到尚未验证的节点。
+function filterFinishedLines(text) {
+  const lines = text.split('\n');
+  const finished = [];
+  const pending = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // 注释行（含上游拉取错误提示）原样保留
+    if (trimmed.startsWith('#')) {
+      finished.push(line);
+      continue;
+    }
+    if (/\|(\d+(?:\.\d+)?)MB\/s/.test(line)) {
+      finished.push(line);
+    } else {
+      pending.push(line);
+    }
+  }
+
+  return {
+    output: sortLinesBySpeed(finished).join('\n'),
+    pendingCount: pending.length
+  };
+}
+
 // 下载测速：调用外部测速站的 /api/diag，由该站实际拉取目标并返回下载速度。
 // 返回 { mbps } 或 { error }。0 KB/s 等测得结果视为可用数据（速度 0 → 低于下限被删除），
 // 只有站点不可达 / 返回体异常才算 error，避免把站点故障当成节点不合格。
@@ -1023,12 +1052,18 @@ async function handleFetch(env, corsHeaders, ctx) {
       // 保险机制：下游拉取时若仍有 #未处理，先同步完成归属地解析再返回；
       // 测速可以滞后（允许带 #待测速），但归属地必须先有。
       const ensured = await ensureGeoBeforeServe(env, cached);
-      return new Response(ensured, {
+      // 只输出已测速的成品节点，待处理节点留在缓存里继续由 cron 处理
+      const { output, pendingCount } = filterFinishedLines(ensured);
+      if (pendingCount > 0) {
+        console.log(`[Fetch] 仅输出成品节点，${pendingCount} 个待处理节点仍在后台处理`);
+      }
+      return new Response(output, {
         headers: { 
           ...corsHeaders, 
           'Content-Type': 'text/plain; charset=utf-8',
           'Cache-Control': 'no-cache',
-          'X-Cache-Status': 'HIT'
+          'X-Cache-Status': 'HIT',
+          'X-Pending-Count': String(pendingCount)
         }
       });
     }
@@ -1042,12 +1077,14 @@ async function handleFetch(env, corsHeaders, ctx) {
     const output = await aggregateLinks(env);
     // aggregateLinks 会写入缓存；返回前同样先补齐归属地。
     const ensured = await ensureGeoBeforeServe(env, output);
-    return new Response(ensured, {
+    const { output: finished, pendingCount } = filterFinishedLines(ensured);
+    return new Response(finished, {
       headers: { 
         ...corsHeaders, 
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-cache',
-        'X-Cache-Status': 'MISS'
+        'X-Cache-Status': 'MISS',
+        'X-Pending-Count': String(pendingCount)
       }
     });
   } catch (e) {
@@ -1106,8 +1143,8 @@ const MAX_SPEED_PER_RUN = 40;
 // 下载测速连续失败达到该次数即淘汰，避免测不通的节点永久停留在 #待测速。
 const MAX_SPEED_FAILS = 3;
 // 下载速度保留下限（MB/s）。实测 us.txt/sg.txt 的 443 节点峰值可达 42-91 MB/s，
-// 而限流期/低质节点多在 0.6-12 MB/s。取 30 作为分界，只保留高速节点。
-const MIN_SPEED_MBPS = 30;
+// 而限流期/低质节点多在 0.6-12 MB/s。取 50 作为分界，只保留高速节点。
+const MIN_SPEED_MBPS = 50;
 // 判定原则（依据实测，而非站点 role 的字面含义）：
 // - 站点 role 判定的是「能否作 CF 回源/优选」，与能否承载 XHTTP 隧道无关；
 // - role 还会随采样浮动（同一 IP 可能给出 普通IP / 节点|Proxyip），仅用于日志提示；
