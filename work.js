@@ -11,11 +11,11 @@ export default {
     }
   },
 
-  // 整点半自动触发聚合（需在 wrangler.toml 配置 crons = ["0 * * * *"]）
+  // 每 8 小时拉取上游；其他时间推进归属与测速队列。
   async scheduled(event, env, ctx) {
     try {
       if (event.cron === AGGREGATE_CRON) {
-        // 每 3 小时：拉取上游并增量合并（保留已处理结果），然后立即尝试归属。
+        // 每 8 小时：拉取上游并刷新缓存，然后立即尝试归属。
         // 归属给 5 秒预算，跑不完就留给下一个 */5 cron 继续，避免单 invocation 超时。
         console.log('[Scheduled] Aggregation started at', new Date().toISOString());
         await aggregateLinks(env);
@@ -23,7 +23,7 @@ export default {
         await processIpQueue(env, 5000);
         console.log('[Scheduled] Geo phase done.');
       } else {
-        // 处理节点：cron 触发允许 15 分钟，这里用满 10 分钟以提高单轮吞吐。
+        // 每 5 分钟处理节点，单轮按配置的 4.5 分钟预算执行。
         await processIpQueue(env, CRON_RUN_BUDGET_MS);
       }
     } catch (e) {
@@ -115,7 +115,7 @@ async function handleSave(request, env, ctx, corsHeaders) {
     
     await env.LINKS_KV.put('links', links);
     
-    // 保存后自动刷新缓存；IP 队列由每分钟 Cron 独立处理。
+    // 保存后自动刷新缓存；IP 队列由每 5 分钟 Cron 独立处理。
     try {
       await aggregateLinks(env);
     } catch (e) {
@@ -281,7 +281,7 @@ async function writeCachedAggregate(env, output) {
 
 // 实例内处理锁：替代 KV 锁。KV 锁每轮要 2 次写入（put+delete），
 // 在 Free 计划每天仅 1000 次写入的额度下不可接受。
-// 该锁只在当前 isolate 内有效，配合每分钟 cron 已足够避免同一实例内的重复处理；
+// 该锁只在当前 isolate 内有效，配合每 5 分钟 cron 已足够避免同一实例内的重复处理；
 // 即使多实例同时处理，写回是整份覆盖且结果幂等，最坏情况只是重复测速。
 let localProcessing = false;
 
@@ -360,9 +360,9 @@ async function processIpQueue(env, timeBudgetMs = HTTP_RUN_BUDGET_MS) {
         if (!line.includes(PENDING_SPEED_MARK)) {
           const ts = Number((line.match(/@(\d{13})/) || [])[1]) || 0;
           if (Date.now() - ts > SPEED_RESULT_TTL_MS) {
-            const base = line
-              .replace(/\|[^|]*$/, '')   // 去掉末尾的速度及时间戳
-              .trim();
+            const withoutSpeed = line.replace(/\|[^|]*$/, '').trim();
+            const hashIndex = withoutSpeed.indexOf('#');
+            const base = (hashIndex >= 0 ? withoutSpeed.slice(0, hashIndex) : withoutSpeed).trim();
             if (parseEndpoint(base)) {
               lines[i] = `${base}${PENDING_SPEED_MARK}`;
               expiredCount++;
@@ -1158,7 +1158,7 @@ const SPEEDTEST_API_URL = 'https://776771.xyz/api/diag';
 // 外部站单目标耗时约 2-8 秒（含跨境下载与三网探测），超时须显著高于本地建连。
 const SPEEDTEST_TIMEOUT_MS = 20000;
 // Free 计划每天仅 1000 次 KV 写入，而 cached_aggregate 每轮最少写 1 次。
-// 每分钟一轮 = 1440 次/天，必然超限并被平台拒绝写入（表现为处理停滞）。
+// 每 5 分钟一轮最多约 288 次/天，保持在 Free 计划额度内。
 // 因此改为每 5 分钟一轮、单轮跑满 4.5 分钟：288 次/天，稳定在额度内。
 const CRON_RUN_BUDGET_MS = 270 * 1000;
 const HTTP_RUN_BUDGET_MS = 25000;
@@ -1505,7 +1505,7 @@ async function handleAdmin(env) {
     * { box-sizing: border-box; }
     body { 
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; 
-      /* 每3小时触发聚合（需在 wrangler.toml 配置 crons = ["0 */3 * * *"]） */
+      /* 上游聚合每 8 小时触发一次，节点处理每 5 分钟触发一次 */
       margin: 40px auto; 
       padding: 20px; 
       background: #f5f5f5;
@@ -1641,7 +1641,7 @@ async function handleAdmin(env) {
     </div>
 
     <div class="cache-status">
-      <strong>缓存状态：</strong>${cacheInfo} &nbsp;|&nbsp; 每整点自动更新
+      <strong>缓存状态：</strong>${cacheInfo} &nbsp;|&nbsp; 每 5 分钟推进队列，每 8 小时拉取上游
     </div>
     
     <p>在下方输入框中填写链接，每行一个：</p>
@@ -1666,9 +1666,9 @@ async function handleAdmin(env) {
         <li><strong>IP 输出：</strong><code>1.2.3.4:443#JP日本|92MB/s</code>。速度由外部测速站实际下载测得，按速度从快到慢排序</li>
         <li><strong>两阶段处理：</strong>先集中完成<strong>归属地解析</strong>，全部完成后才进入<strong>下载测速</strong>。归属阶段产出 <code>#地区#待测速</code>，测速阶段再补上 <code>|NMB/s</code></li>
         <li><strong>下载测速：</strong>交给外部测速站（GFW Radar）的 <code>/api/diag</code> 实测下载速度。串行请求、间隔 1.5 秒以匹配该站配额，每轮最多 ${MAX_SPEED_PER_RUN} 个；遇 503 立即熔断 45 秒</li>
-        <li><strong>速度过滤：</strong>只保留下载速度 <code>≥ ${MIN_SPEED_MBPS} MB/s</code> 的节点；低于该值（含测出 0 KB/s）的节点会被<strong>直接删除</strong></li>
-        <li><strong>节点分类（VLESS+XHTTP）：</strong>站点 role 只反映「能否作 CF 回源」，不等于能否承载隧道。因此：<code>无效</code> 直接删除；<code>普通IP (非CF)</code> 用 <code>tcpOk</code> 判活后保留并标记 <code>|非CF</code>（可作落地节点）；CF 类角色按隧道下载速度判活</li>
-        <li><strong>速度口径：</strong>速度为测速站经目标实测的下载吞吐。实测 us.txt / sg.txt 的 443 节点可达 42–91 MB/s，门槛按 20 MB/s 标定</li>
+        <li><strong>速度过滤：</strong>只保留下载速度 <code>≥ ${MIN_SPEED_MBPS} MB/s</code> 的节点；速度低于门槛或测得 0 速度时累计失败，达到阈值才淘汰，防止批量误删；明确 TCP 不通时立即删除</li>
+        <li><strong>节点分类：</strong>站点 role 只用于诊断，不参与淘汰判定；归属地解析完成后统一按实测下载速度和连通性处理节点</li>
+        <li><strong>速度口径：</strong>速度为测速站经目标实测的下载吞吐，保留门槛为 <code>${MIN_SPEED_MBPS} MB/s</code></li>
         <li><strong>试运行开关：</strong>当前 <code>SPEED_DRY_RUN = ${SPEED_DRY_RUN}</code>，为 <code>true</code> 时只把「本应删除」的节点写入 Worker 日志而不真删</li>
         <li><strong>优选域名剔除：</strong>上游中形如 <code>cf.example.com:443</code> 的域名行会被<strong>直接丢弃</strong>，只保留 <code>IP:端口</code> 形式的真实节点（Anycast 域名的国家与速度对客户端选点无参考价值）</li>
         <li><strong>失败处理：</strong>归属地未确认的节点保留 <code>#未处理</code>；测速失败的保留 <code>#待测速</code> 并在后续轮次重试，连续 ${MAX_SPEED_FAILS} 次失败即淘汰；<code>#CN中国</code> 节点始终直接删除</li>
