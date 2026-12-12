@@ -9,8 +9,8 @@ pattern = "api.weial.us.ci"
 custom_domain = true
 
 [triggers]
-# 每 5 分钟处理一轮（单轮跑 4.5 分钟，控制在 KV 每日写入额度内）；每 8 小时重新拉取上游
-crons = ["*/5 * * * *", "0 */8 * * *"]
+# 每 5 分钟触发一次；Worker 在 UTC 00:00、08:00、16:00 同时刷新上游并处理队列
+crons = ["*/5 * * * *"]
 
 [[kv_namespaces]]
 binding = "LINKS_KV"
