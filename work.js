@@ -11,26 +11,31 @@ export default {
     }
   },
 
-  // 每 8 小时拉取上游；其他时间推进归属与测速队列。
+  // 单一 Cron 负责推进队列，并在 UTC 每 8 小时整点刷新上游。
   async scheduled(event, env, ctx) {
-    try {
-      if (event.cron === AGGREGATE_CRON) {
-        // 每 8 小时：拉取上游并刷新缓存，然后立即尝试归属。
-        // 归属给 5 秒预算，跑不完就留给下一个 */5 cron 继续，避免单 invocation 超时。
+    if (isUpstreamRefreshTime(event.scheduledTime)) {
+      try {
         console.log('[Scheduled] Aggregation started at', new Date().toISOString());
         await aggregateLinks(env);
-        console.log('[Scheduled] Aggregation completed, starting geo phase.');
-        await processIpQueue(env, 5000);
-        console.log('[Scheduled] Geo phase done.');
-      } else {
-        // 每 5 分钟处理节点，单轮按配置的 4.5 分钟预算执行。
-        await processIpQueue(env, CRON_RUN_BUDGET_MS);
+        console.log('[Scheduled] Aggregation completed.');
+      } catch (e) {
+        console.error('[Scheduled] aggregation failed:', e.message);
       }
+    }
+
+    try {
+      // 每次 Cron 都推进归属与测速；聚合失败时也继续处理已有缓存。
+      await processIpQueue(env, CRON_RUN_BUDGET_MS);
     } catch (e) {
-      console.error('[Scheduled] failed:', e.message);
+      console.error('[Scheduled] queue processing failed:', e.message);
     }
   }
 };
+
+function isUpstreamRefreshTime(scheduledTime) {
+  const scheduledAt = new Date(scheduledTime);
+  return scheduledAt.getUTCMinutes() === 0 && scheduledAt.getUTCHours() % 8 === 0;
+}
 
 async function handleRequest(request, env, ctx) {
   // 检查 KV 绑定
@@ -774,8 +779,9 @@ function filterFinishedLines(text) {
       finished.push(line);
       continue;
     }
-    if (/\|(\d+(?:\.\d+)?)MB\/s/.test(line)) {
-      finished.push(line);
+    const measured = line.match(/^(.+?)#([^#|]+)\|(\d+(?:\.\d+)?)MB\/s(?:@\d{13})?$/);
+    if (measured) {
+      finished.push(`${measured[1]}#${measured[2]}+${measured[3]}MB/s`);
     } else {
       pending.push(line);
     }
@@ -1175,9 +1181,6 @@ const CLOUDFLARE_MARK = 'CLOUDFLARE';
 const BATCH_API_URL = 'http://ip-api.com/batch';
 const BATCH_API_URL_SECONDARY = 'https://countries.dev/ip?fields=name';
 const BATCH_API_URL_GEOJS = 'https://get.geojs.io/v1/ip/country.json?ip=';
-// 定时触发：区分「重新拉取上游」与「增量处理 IP」
-const AGGREGATE_CRON = '0 */8 * * *'; // 每 8 小时拉取一次上游订阅
-
 // 国家代码到中文的映射（常用）
 const countryCodeMap = {
   'CN': '中国', 'US': '美国', 'JP': '日本', 'KR': '韩国', 'SG': '新加坡',
@@ -1663,7 +1666,7 @@ async function handleAdmin(env) {
         <li><strong>读取方式：</strong>访问 <code>/fetch</code> 直接返回缓存，不触发后台任务；未完成项由<strong>每 5 分钟</strong>的定时任务推进（每轮最多 400 个，限时 4.5 分钟）</li>
         <li><strong>结果格式：</strong>每行原有 <code>#</code> 之后的文字会被丢弃，由程序重新追加结果标记</li>
         <li><strong>IP 归属地（三源投票）：</strong><code>ip-api</code>、<code>countries.dev</code>、<code>GeoJS</code> 三个免费免 Key 的批量接口并行查询，国家代码至少两家一致才采纳</li>
-        <li><strong>IP 输出：</strong><code>1.2.3.4:443#JP日本|92MB/s</code>。速度由外部测速站实际下载测得，按速度从快到慢排序</li>
+        <li><strong>IP 输出：</strong><code>1.2.3.4:443#JP日本+92MB/s</code>。速度由外部测速站实际下载测得，按速度从快到慢排序</li>
         <li><strong>两阶段处理：</strong>先集中完成<strong>归属地解析</strong>，全部完成后才进入<strong>下载测速</strong>。归属阶段产出 <code>#地区#待测速</code>，测速阶段再补上 <code>|NMB/s</code></li>
         <li><strong>下载测速：</strong>交给外部测速站（GFW Radar）的 <code>/api/diag</code> 实测下载速度。串行请求、间隔 1.5 秒以匹配该站配额，每轮最多 ${MAX_SPEED_PER_RUN} 个；遇 503 立即熔断 45 秒</li>
         <li><strong>速度过滤：</strong>只保留下载速度 <code>≥ ${MIN_SPEED_MBPS} MB/s</code> 的节点；速度低于门槛或测得 0 速度时累计失败，达到阈值才淘汰，防止批量误删；明确 TCP 不通时立即删除</li>
