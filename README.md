@@ -74,6 +74,6 @@ KV 绑定 `LINKS_KV`：
 
 - `links`：上游订阅链接
 - `state`：节点状态文档（当前实现读写）
-- `cached_aggregate`：旧版文本缓存，仅在 `state` 不存在时读取一次用于迁移，不再写入
+- `cached_aggregate`、`upstream_hash`：旧版键，仅在 `state` 不存在时读取 `cached_aggregate` 用于迁移，不再写入；保留以便回滚
 
-回滚到旧版实现：`git revert` 恢复 `work.js`，把 `wrangler.toml` 的 `main` 改回 `work.js` 后重新部署；旧版缓存键仍保留。
+回滚到旧版实现：`git checkout a03a62e -- work.js`，把 `wrangler.toml` 的 `main` 改回 `work.js` 后重新部署。
