@@ -1,5 +1,5 @@
 name = "api"
-main = "work.js"
+main = "src/index.js"
 compatibility_date = "2024-01-01"
 workers_dev = true
 preview_urls = false
@@ -9,7 +9,8 @@ pattern = "api.weial.us.ci"
 custom_domain = true
 
 [triggers]
-# 每 5 分钟触发一次；Worker 在 UTC 00:00、08:00、16:00 同时刷新上游并处理队列
+# 单一 cron：每 5 分钟推进一轮流水线（单轮 4.5 分钟，控制在 KV 每日写入额度内）。
+# 上游刷新由流水线按「距上次拉取超过 8 小时」判断，无需单独注册 cron。
 crons = ["*/5 * * * *"]
 
 [[kv_namespaces]]
