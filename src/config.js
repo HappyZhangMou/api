@@ -42,9 +42,11 @@ export const GEO = {
 export const SPEED = {
   API_URL: 'https://776771.xyz/api/diag',
   TIMEOUT_MS: 20000,
-  MIN_MBPS: 40,                 // 低于该速度的节点不保留
+  MIN_MBPS: 40,                 // 低于该速度的节点不进入输出
   MAX_PER_RUN: 40,
+  MAX_OUTPUT: 30,                // 输出节点上限
   REQUEST_INTERVAL_MS: 1500,    // 串行请求，匹配测速站配额
+  ZERO_RETRY_DELAY_MS: 6000,    // 0 KB/s 读数不可靠，重测前的等待
   RESULT_TTL_MS: 30 * 60 * 1000,
   MAX_FAILS: 3,                 // 连续失败达到该次数即淘汰
   CIRCUIT_COOLDOWN_MS: 45 * 1000,

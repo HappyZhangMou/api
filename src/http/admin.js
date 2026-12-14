@@ -3,6 +3,7 @@
  */
 
 import { BUDGET, CRON, GEO, LIMITS, SPEED, UPSTREAM } from '../config.js';
+import { DEAD_RETRY_MS } from '../core/model.js';
 import { escapeHtml } from './respond.js';
 
 const MINUTES_PER_RUN = Math.round(BUDGET.CRON_RUN_MS / 60000);
@@ -84,8 +85,11 @@ export function renderAdmin({ links = '', counts = null, lastUpstreamAt = 0, upd
       <li><strong>归属：</strong>ip-api、GeoJS 权重 1，countries.dev 权重 0.5（实测该源常与另外两源冲突）；加权得分 ≥ ${GEO.MIN_WEIGHT_MAJORITY} 且严格领先才采纳。单节点失败 ${GEO.SINGLE_SOURCE_AFTER_ROUNDS} 轮后降级为单源，${GEO.MAX_ATTEMPTS_PER_NODE} 轮仍失败则放行测速、地区留空。</li>
       <li><strong>跳过：</strong>ip-api 判定为 Cloudflare（AS13335）的节点、以及归属为中国大陆的节点直接跳过。</li>
       <li><strong>测速：</strong>外部测速站串行请求，间隔 ${SPEED.REQUEST_INTERVAL_MS / 1000} 秒，每轮最多 ${SPEED.MAX_PER_RUN} 个；遇 429/503 立即熔断 ${SPEED.CIRCUIT_COOLDOWN_MS / 1000} 秒。</li>
-      <li><strong>门槛：</strong>只输出实测下载速度 ≥ ${SPEED.MIN_MBPS} MB/s 的节点。速度偏低或测出 0 速度先记失败，连续 ${SPEED.MAX_FAILS} 轮才淘汰；速度 0 且 TCP 不通立即淘汰。</li>
-      <li><strong>复测：</strong>测速结果超过 ${SPEED.RESULT_TTL_MS / 60000} 分钟后重新排队；复测完成前节点仍按原速度输出，因此输出不会抖动。</li>
+      <li><strong>门槛：</strong>实测下载速度 ≥ ${SPEED.MIN_MBPS} MB/s 的节点才进入输出，输出上限 ${SPEED.MAX_OUTPUT} 个。</li>
+      <li><strong>0 速度重测：</strong>单次 0 KB/s 读数不可靠（实测同一节点波动可达 2.4 倍），等待 ${SPEED.ZERO_RETRY_DELAY_MS / 1000} 秒后重测一次；两次都「0 KB/s 且 TCP 不通」才判定不可用，任一次连通只算「测不出速度」。</li>
+      <li><strong>淘汰：</strong>未在输出中的节点连续 ${SPEED.MAX_FAILS} 轮失败才淘汰；淘汰即丢弃历史速度，${Math.round(DEAD_RETRY_MS / 3600000)} 小时后上游刷新时重新排队一次。</li>
+      <li><strong>复测：</strong>测速结果超过 ${SPEED.RESULT_TTL_MS / 60000} 分钟后重新排队。复测完成前节点仍按原速度输出；复测不达标也不离开输出，保留旧速度与旧时间戳，直到被新的合格节点替换。</li>
+      <li><strong>替换：</strong>新的合格节点优先替换输出中最慢的过期节点；没有过期节点且输出已达上限时，必须比最慢的输出节点更快才替换它，否则回到待测速队列。被替换的节点保留归属、丢弃速度。</li>
       <li><strong>节奏：</strong>每 ${CRON.EVERY_MINUTES} 分钟自动跑一轮（单轮限时 ${MINUTES_PER_RUN} 分钟），距上次拉取上游超过 ${CRON.REFRESH_EVERY_HOURS} 小时则顺带刷新上游。</li>
       <li><strong>读路径只读：</strong><code>/fetch</code> 与 <code>/status</code> 不写 KV、不调用外部接口，未完成节点留在后台继续处理。</li>
     </ul>

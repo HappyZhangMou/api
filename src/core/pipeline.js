@@ -10,7 +10,7 @@ import { BUDGET, CRON, GEO } from '../config.js';
 import { formatRegion } from '../lib/countries.js';
 import { createBudget } from '../lib/util.js';
 import { isCoolingDown, lookupBatch, noteSourceFailure, resetSourceFailure, vote } from './geo.js';
-import { SKIP_REASON, STATUS, countByStatus } from './model.js';
+import { SKIP_REASON, STATUS, countByStatus, restoreQualifiedDead } from './model.js';
 import { runSpeedPhase } from './speed.js';
 import { loadState, saveState } from './store.js';
 import { refreshUpstream } from './upstream.js';
@@ -179,9 +179,16 @@ export async function runPipeline(env, options = {}) {
   }
 
   stats.geo = await runGeoPhase(state, { budget, fetchImpl, now, logger });
+
+  // 迁移：把被旧版本误判为不可用、但历史速度达标的节点恢复进输出（幂等，仅首次生效）。
+  stats.restored = restoreQualifiedDead(state);
+  if (stats.restored > 0) {
+    logger.log(`[Pipeline] 恢复 ${stats.restored} 个曾达标但被误判为不可用的节点`);
+  }
+
   stats.speed = await runSpeedPhase(state, { budget, fetchImpl, now, logger });
 
-  stats.changed = Boolean(stats.geo.changed || stats.speed.changed);
+  stats.changed = Boolean(stats.geo.changed || stats.speed.changed || stats.restored > 0);
   if (stats.changed) {
     state.updatedAt = now();
     await saveState(env, state, { intervalMs: writeIntervalMs });
@@ -191,7 +198,8 @@ export async function runPipeline(env, options = {}) {
   stats.elapsedMs = budget.elapsedMs;
   logger.log(
     `[Pipeline] 归属 +${stats.geo.resolved}（跳过 ${stats.geo.skipped}，放行 ${stats.geo.released}，延后 ${stats.geo.deferred}），` +
-      `测速 +${stats.speed.ok}（淘汰 ${stats.speed.dead}，延后 ${stats.speed.deferred}），耗时 ${stats.elapsedMs}ms`
+      `测速 +${stats.speed.ok}（准入 ${stats.speed.admitted}，替换 ${stats.speed.evicted}，保留 ${stats.speed.kept}，` +
+      `淘汰 ${stats.speed.dead}，延后 ${stats.speed.deferred}），耗时 ${stats.elapsedMs}ms`
   );
   return stats;
 }

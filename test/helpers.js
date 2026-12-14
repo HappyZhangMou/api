@@ -83,13 +83,22 @@ export function geoFetch(data = {}, status = {}) {
   };
 }
 
-/** 测速站假实现：results = { "1.2.3.4:443": { downloadSpeed, tcpOk, role } | { status } } */
+/**
+ * 测速站假实现。
+ * results = { "1.2.3.4:443": entry | [entry, ...] }
+ * entry 为 { downloadSpeed, tcpOk, role } 或 { status } 或 { body }；
+ * 数组表示按顺序返回的多次测量结果（用于验证 0 KB/s 重测）。
+ */
 export function speedFetch(results = {}) {
+  const calls = new Map();
   return async resource => {
     const url = new URL(String(resource));
     const target = url.searchParams.get('ip');
-    const entry = results[target];
-    if (!entry) throw new Error(`unexpected speed target: ${target}`);
+    const configured = results[target];
+    if (configured === undefined) throw new Error(`unexpected speed target: ${target}`);
+    const index = calls.get(target) || 0;
+    calls.set(target, index + 1);
+    const entry = Array.isArray(configured) ? configured[Math.min(index, configured.length - 1)] : configured;
     if (entry.status) return jsonResponse('', entry.status);
     if (entry.body !== undefined) return jsonResponse(entry.body);
     return jsonResponse({

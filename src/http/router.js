@@ -84,6 +84,7 @@ async function handleStatus(env) {
     pipeline: { running: isRunning() },
     config: {
       minMbps: SPEED.MIN_MBPS,
+      maxOutput: SPEED.MAX_OUTPUT,
       speedTtlMinutes: SPEED.RESULT_TTL_MS / 60000,
       maxSpeedPerRun: SPEED.MAX_PER_RUN,
       maxGeoPerRun: GEO.MAX_PER_RUN,
@@ -209,7 +210,8 @@ async function handleProcessNow(env) {
     if (stats.error) return text(`Process Error: ${stats.error}`, { status: 502 });
     return text(
       `处理完成：归属 +${stats.geo.resolved}（跳过 ${stats.geo.skipped}，延后 ${stats.geo.deferred}），` +
-        `测速 +${stats.speed.ok}（淘汰 ${stats.speed.dead}，延后 ${stats.speed.deferred}），` +
+        `测速 +${stats.speed.ok}（准入 ${stats.speed.admitted}，替换 ${stats.speed.evicted}，保留 ${stats.speed.kept}，` +
+        `淘汰 ${stats.speed.dead}，延后 ${stats.speed.deferred}），恢复 ${stats.restored}，` +
         `可输出 ${stats.counts.servable}/${stats.counts.total}，耗时 ${stats.elapsedMs}ms`
     );
   } finally {

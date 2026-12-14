@@ -120,7 +120,9 @@ function normalizeNode(key, node) {
   if (!node || typeof node !== 'object') return null;
   const endpoint = parseEndpoint(String(node.key || key || ''));
   if (!endpoint) return null;
-  const mbps = Number(node.mbps);
+  // Number(null) 为 0，未测速节点会被误当成「0 速度」，必须显式保留 null。
+  const rawMbps = node.mbps;
+  const mbps = rawMbps === null || rawMbps === undefined || rawMbps === '' ? null : Number(rawMbps);
   return {
     hostname: endpoint.hostname,
     port: endpoint.port,
@@ -268,4 +270,72 @@ export function enforceNodeLimit(state, max = LIMITS.MAX_NODES) {
   const dropCount = nodes.length - max;
   for (let i = 0; i < dropCount; i++) delete state.nodes[ordered[i].key];
   return dropCount;
+}
+
+/** 节点离开输出、回到待测速队列：保留归属，丢弃速度与失败计数。 */
+export function requeueNode(node) {
+  node.st = STATUS.GEO;
+  node.mbps = null;
+  node.at = 0;
+  node.sf = 0;
+  node.why = null;
+  return node;
+}
+
+/**
+ * 接纳一个刚达标的节点进入输出。调用前需先写入 node.mbps。
+ * 1. 输出里有过期节点 → 替换其中速度最慢的一个；
+ * 2. 输出未达上限 → 直接加入；
+ * 3. 输出已达上限 → 只有比最慢的输出节点更快时才替换它，否则回到待测速队列。
+ * 被替换的节点回到待测速队列，保留归属、丢弃速度。
+ */
+export function admitNode(state, node, options = {}) {
+  const {
+    minMbps = SPEED.MIN_MBPS,
+    maxOutput = SPEED.MAX_OUTPUT,
+    now = Date.now(),
+    ttlMs = SPEED.RESULT_TTL_MS,
+  } = options;
+
+  const others = Object.values(state.nodes).filter(
+    other => other.key !== node.key && isServable(other, minMbps)
+  );
+  const bySlowest = (left, right) => left.mbps - right.mbps || left.key.localeCompare(right.key);
+
+  let evicted = null;
+  const expired = others.filter(other => isStale(other, now, ttlMs)).sort(bySlowest);
+  if (expired.length > 0) {
+    evicted = expired[0];
+  } else if (others.length > 0 && others.length >= maxOutput) {
+    const slowest = [...others].sort(bySlowest)[0];
+    if (!(node.mbps > slowest.mbps)) {
+      requeueNode(node);
+      return { admitted: false, evicted: null };
+    }
+    evicted = slowest;
+  }
+
+  if (evicted) requeueNode(evicted);
+  node.st = STATUS.DONE;
+  return { admitted: true, evicted };
+}
+
+/**
+ * 迁移：旧版本会把达标节点误判为不可用（0 KB/s 累计 3 次即永久淘汰），
+ * 这里把仍带有达标历史速度的不可用节点恢复为已测速状态。
+ * at 保持原值，因此它们会被视为过期：进入复测队列，也可被新的合格节点替换。
+ */
+export function restoreQualifiedDead(state, options = {}) {
+  const { minMbps = SPEED.MIN_MBPS } = options;
+  let restored = 0;
+  for (const node of Object.values(state.nodes)) {
+    if (node.st !== STATUS.SKIP || node.why !== SKIP_REASON.DEAD) continue;
+    if (!Number.isFinite(node.mbps) || node.mbps < minMbps) continue;
+    node.st = STATUS.DONE;
+    node.why = null;
+    node.sf = 0;
+    node.at = 0;
+    restored++;
+  }
+  return restored;
 }

@@ -70,7 +70,7 @@ function stateWithNodes(entries) {
   return state;
 }
 
-const baseOptions = { intervalMs: 0, logger: silentLogger() };
+const baseOptions = { intervalMs: 0, zeroRetryDelayMs: 0, logger: silentLogger() };
 
 test('runSpeedPhase：达标节点写入速度，偏低节点累计失败后淘汰', async () => {
   resetSpeedRuntime();
@@ -99,14 +99,56 @@ test('runSpeedPhase：达标节点写入速度，偏低节点累计失败后淘�
   assert.equal(state.nodes['2.2.2.2:443'].why, 'dead');
 });
 
-test('runSpeedPhase：速度 0 且 TCP 不通立即淘汰', async () => {
+test('runSpeedPhase：两次确认「0 KB/s 且 TCP 不通」才淘汰', async () => {
   resetSpeedRuntime();
   const state = stateWithNodes({ '1.1.1.1:443': { st: STATUS.GEO } });
   const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '0 KB/s', tcpOk: false } });
 
   const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl });
+  assert.equal(stats.measured, 1);
+  assert.equal(stats.retried, 1);
   assert.equal(stats.dead, 1);
   assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.SKIP);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, null);
+});
+
+test('runSpeedPhase：0 KB/s 重测后恢复速度则按实测结果判定', async () => {
+  resetSpeedRuntime();
+  const state = stateWithNodes({ '1.1.1.1:443': { st: STATUS.GEO } });
+  const fetchImpl = speedFetch({
+    '1.1.1.1:443': [{ downloadSpeed: '0 KB/s', tcpOk: true }, { downloadSpeed: '120 MB/s' }],
+  });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl, now: () => 5000 });
+  assert.equal(stats.retried, 1);
+  assert.equal(stats.ok, 1);
+  assert.equal(stats.dead, 0);
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.DONE);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, 120);
+});
+
+test('runSpeedPhase：0 KB/s 两次都测不出但 TCP 连通，计为失败而非不可用', async () => {
+  resetSpeedRuntime();
+  const state = stateWithNodes({ '1.1.1.1:443': { st: STATUS.GEO } });
+  const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '0 KB/s', tcpOk: true } });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl });
+  assert.equal(stats.dead, 0);
+  assert.equal(stats.slow, 1);
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.GEO);
+  assert.equal(state.nodes['1.1.1.1:443'].sf, 1);
+});
+
+test('runSpeedPhase：0 KB/s 但预算不足无法重测时延后', async () => {
+  resetSpeedRuntime();
+  const state = stateWithNodes({ '1.1.1.1:443': { st: STATUS.GEO } });
+  const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '0 KB/s', tcpOk: false } });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, budget: createBudget(60000, 1), fetchImpl });
+  assert.equal(stats.retried, 0);
+  assert.equal(stats.deferred, 1);
+  assert.equal(stats.dead, 0);
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.GEO);
 });
 
 test('runSpeedPhase：整轮大面积 0 速度视为测速站异常，不计失败', async () => {
@@ -237,7 +279,7 @@ test('runSpeedPhase：过期成品复测完成前保持原速度', async () => {
   assert.equal(state.nodes['2.2.2.2:443'].at, now - 1000);
 });
 
-test('runSpeedPhase：复测不达标不覆盖旧速度，按失败次数处理', async () => {
+test('runSpeedPhase：输出中的节点复测不达标时保留旧速度继续输出', async () => {
   resetSpeedRuntime();
   const now = 10_000_000_000;
   const state = stateWithNodes({
@@ -246,10 +288,97 @@ test('runSpeedPhase：复测不达标不覆盖旧速度，按失败次数处理'
   const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '5 MB/s' } });
 
   const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl, now: () => now });
-  assert.equal(stats.slow, 1);
+  assert.equal(stats.kept, 1);
+  assert.equal(stats.slow, 0);
   assert.equal(state.nodes['1.1.1.1:443'].mbps, 300);
-  assert.equal(state.nodes['1.1.1.1:443'].sf, 1);
+  assert.equal(state.nodes['1.1.1.1:443'].at, now - SPEED.RESULT_TTL_MS - 1);
+  assert.equal(state.nodes['1.1.1.1:443'].sf, 0);
   assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.DONE);
+});
+
+test('runSpeedPhase：输出中的节点复测不可用时仍保留旧速度', async () => {
+  resetSpeedRuntime();
+  const now = 10_000_000_000;
+  const state = stateWithNodes({
+    '1.1.1.1:443': { st: STATUS.DONE, mbps: 300, at: now - SPEED.RESULT_TTL_MS - 1 },
+  });
+  const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '0 KB/s', tcpOk: false } });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl, now: () => now });
+  assert.equal(stats.kept, 1);
+  assert.equal(stats.dead, 0);
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.DONE);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, 300);
+});
+
+test('runSpeedPhase：输出中的节点复测达标后刷新速度且不再过期', async () => {
+  resetSpeedRuntime();
+  const now = 10_000_000_000;
+  const state = stateWithNodes({
+    '1.1.1.1:443': { st: STATUS.DONE, mbps: 300, at: now - SPEED.RESULT_TTL_MS - 1 },
+  });
+  const fetchImpl = speedFetch({ '1.1.1.1:443': { downloadSpeed: '80 MB/s' } });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl, now: () => now });
+  assert.equal(stats.ok, 1);
+  assert.equal(stats.admitted, 0);
+  assert.equal(stats.evicted, 0);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, 80);
+  assert.equal(state.nodes['1.1.1.1:443'].at, now);
+});
+
+test('runSpeedPhase：新合格节点替换最慢的过期节点', async () => {
+  resetSpeedRuntime();
+  const now = 10_000_000_000;
+  const staleAt = now - SPEED.RESULT_TTL_MS - 1;
+  const state = stateWithNodes({
+    '1.1.1.1:443': { st: STATUS.DONE, mbps: 300, at: staleAt },
+    '2.2.2.2:443': { st: STATUS.DONE, mbps: 120, at: staleAt },
+    '3.3.3.3:443': { st: STATUS.GEO },
+  });
+  const fetchImpl = speedFetch({
+    '1.1.1.1:443': { downloadSpeed: '5 MB/s' },
+    '2.2.2.2:443': { downloadSpeed: '5 MB/s' },
+    '3.3.3.3:443': { downloadSpeed: '60 MB/s' },
+  });
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl, now: () => now });
+  assert.equal(stats.admitted, 1);
+  assert.equal(stats.evicted, 1);
+  // 最慢的过期节点 2.2.2.2（120）被替换，回到待测速队列且速度清空
+  assert.equal(state.nodes['2.2.2.2:443'].st, STATUS.GEO);
+  assert.equal(state.nodes['2.2.2.2:443'].mbps, null);
+  assert.equal(state.nodes['2.2.2.2:443'].region !== undefined, true);
+  // 较快的 1.1.1.1 保留旧速度继续输出
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.DONE);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, 300);
+  assert.equal(state.nodes['3.3.3.3:443'].st, STATUS.DONE);
+  assert.equal(state.nodes['3.3.3.3:443'].mbps, 60);
+});
+
+test('runSpeedPhase：输出达上限时新节点必须更快才能替换最慢节点', async () => {
+  resetSpeedRuntime();
+  const now = 10_000_000_000;
+  const entries = {};
+  const results = {};
+  for (let i = 1; i <= SPEED.MAX_OUTPUT; i++) {
+    entries[`1.1.1.${i}:443`] = { st: STATUS.DONE, mbps: 100 + i, at: now };
+    results[`1.1.1.${i}:443`] = { downloadSpeed: '5 MB/s' };
+  }
+  entries['9.9.9.9:443'] = { st: STATUS.GEO };
+  results['9.9.9.9:443'] = { downloadSpeed: '50 MB/s' };
+  const state = stateWithNodes(entries);
+
+  const stats = await runSpeedPhase(state, { ...baseOptions, fetchImpl: speedFetch(results), now: () => now });
+  assert.equal(stats.admitted, 0);
+  assert.equal(stats.rejected, 1);
+  assert.equal(stats.evicted, 0);
+  assert.equal(state.nodes['9.9.9.9:443'].st, STATUS.GEO);
+  assert.equal(state.nodes['9.9.9.9:443'].mbps, null);
+  // 输出里的节点一个都没被换掉
+  for (let i = 1; i <= SPEED.MAX_OUTPUT; i++) {
+    assert.equal(state.nodes[`1.1.1.${i}:443`].st, STATUS.DONE);
+  }
 });
 
 test('runSpeedPhase：预算耗尽时剩余节点延后', async () => {

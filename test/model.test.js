@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   STATUS,
+  admitNode,
   countByStatus,
   createNode,
   createState,
@@ -13,9 +14,12 @@ import {
   normalizeState,
   outputLines,
   parseLegacyState,
+  requeueNode,
   resetNodes,
+  restoreQualifiedDead,
   serializeNode,
 } from '../src/core/model.js';
+import { SPEED } from '../src/config.js';
 import { parseEndpoint } from '../src/lib/ip.js';
 
 function endpoints(...keys) {
@@ -222,4 +226,128 @@ test('enforceNodeLimit 优先丢弃已跳过与最旧的节点', () => {
   assert.equal(state.nodes['3.3.3.3:443'], undefined);
   assert.equal(Object.keys(state.nodes).length, 2);
   assert.equal(enforceNodeLimit(state, 5), 0);
+});
+
+test('normalizeState 保留未测速节点的 mbps: null', () => {
+  const state = normalizeState({
+    nodes: {
+      '1.1.1.1:443': { key: '1.1.1.1:443', st: STATUS.GEO, mbps: null, at: 0 },
+      '2.2.2.2:443': { key: '2.2.2.2:443', st: STATUS.GEO },
+      '3.3.3.3:443': { key: '3.3.3.3:443', st: STATUS.DONE, mbps: 0, at: 5 },
+    },
+  });
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, null);
+  assert.equal(state.nodes['2.2.2.2:443'].mbps, null);
+  assert.equal(state.nodes['3.3.3.3:443'].mbps, 0);
+  assert.equal(isServable(state.nodes['1.1.1.1:443']), false);
+});
+
+test('requeueNode 保留归属，丢弃速度与失败计数', () => {
+  const item = node('1.1.1.1:443', {
+    st: STATUS.DONE,
+    mbps: 180,
+    at: 12345,
+    sf: 2,
+    why: 'dead',
+    region: 'US美国',
+  });
+  requeueNode(item);
+  assert.equal(item.st, STATUS.GEO);
+  assert.equal(item.mbps, null);
+  assert.equal(item.at, 0);
+  assert.equal(item.sf, 0);
+  assert.equal(item.why, null);
+  assert.equal(item.region, 'US美国');
+});
+
+test('admitNode：输出未达上限时直接加入', () => {
+  const now = 10_000;
+  const state = createState();
+  state.nodes = {
+    '1.1.1.1:443': node('1.1.1.1:443', { st: STATUS.DONE, mbps: 100, at: now }),
+  };
+  const candidate = node('2.2.2.2:443', { st: STATUS.GEO, mbps: 50 });
+  state.nodes[candidate.key] = candidate;
+
+  const outcome = admitNode(state, candidate, { maxOutput: 30, now, ttlMs: 1000 });
+  assert.deepEqual(outcome, { admitted: true, evicted: null });
+  assert.equal(candidate.st, STATUS.DONE);
+  assert.equal(candidate.mbps, 50);
+});
+
+test('admitNode：替换最慢的过期节点，被替换者回到待测速队列', () => {
+  const now = 10_000;
+  const staleAt = now - 2000;
+  const state = createState();
+  state.nodes = {
+    '1.1.1.1:443': node('1.1.1.1:443', { st: STATUS.DONE, mbps: 300, at: staleAt }),
+    '2.2.2.2:443': node('2.2.2.2:443', { st: STATUS.DONE, mbps: 120, at: staleAt }),
+  };
+  const candidate = node('3.3.3.3:443', { st: STATUS.GEO, mbps: 45, region: 'US美国' });
+  state.nodes[candidate.key] = candidate;
+
+  const outcome = admitNode(state, candidate, { maxOutput: 30, now, ttlMs: 1000 });
+  assert.equal(outcome.admitted, true);
+  assert.equal(outcome.evicted.key, '2.2.2.2:443');
+  assert.equal(candidate.st, STATUS.DONE);
+  // 被替换者保留归属但丢弃速度与失败计数
+  const evicted = state.nodes['2.2.2.2:443'];
+  assert.equal(evicted.st, STATUS.GEO);
+  assert.equal(evicted.mbps, null);
+  assert.equal(evicted.at, 0);
+  assert.equal(evicted.sf, 0);
+  // 较快的过期节点不受影响
+  assert.equal(state.nodes['1.1.1.1:443'].st, STATUS.DONE);
+  assert.equal(state.nodes['1.1.1.1:443'].mbps, 300);
+});
+
+test('admitNode：已达上限时必须比最慢输出更快，否则回到待测速队列', () => {
+  const now = 10_000;
+  const state = createState();
+  state.nodes = {
+    '1.1.1.1:443': node('1.1.1.1:443', { st: STATUS.DONE, mbps: 100, at: now }),
+    '2.2.2.2:443': node('2.2.2.2:443', { st: STATUS.DONE, mbps: 60, at: now }),
+  };
+  const slower = node('3.3.3.3:443', { st: STATUS.GEO, mbps: 60 });
+  state.nodes[slower.key] = slower;
+
+  const rejected = admitNode(state, slower, { maxOutput: 2, now, ttlMs: 1000 });
+  assert.deepEqual(rejected, { admitted: false, evicted: null });
+  assert.equal(slower.st, STATUS.GEO);
+  assert.equal(slower.mbps, null);
+  assert.equal(state.nodes['2.2.2.2:443'].st, STATUS.DONE);
+
+  const faster = node('4.4.4.4:443', { st: STATUS.GEO, mbps: 61 });
+  state.nodes[faster.key] = faster;
+  const admitted = admitNode(state, faster, { maxOutput: 2, now, ttlMs: 1000 });
+  assert.equal(admitted.admitted, true);
+  assert.equal(admitted.evicted.key, '2.2.2.2:443');
+  assert.equal(state.nodes['2.2.2.2:443'].st, STATUS.GEO);
+  assert.equal(faster.st, STATUS.DONE);
+});
+
+test('restoreQualifiedDead：只恢复曾达标的不可用节点，且幂等', () => {
+  const state = createState();
+  state.nodes = {
+    '1.1.1.1:443': node('1.1.1.1:443', { st: STATUS.SKIP, why: 'dead', mbps: 128.2, at: 999, sf: 3 }),
+    '2.2.2.2:443': node('2.2.2.1:443', { st: STATUS.SKIP, why: 'dead', mbps: 5, at: 999 }),
+    '3.3.3.3:443': node('3.3.3.3:443', { st: STATUS.SKIP, why: 'cn', mbps: 300, at: 999 }),
+    '4.4.4.4:443': node('4.4.4.4:443', { st: STATUS.SKIP, why: 'dead', mbps: null, at: 999 }),
+  };
+
+  assert.equal(restoreQualifiedDead(state, { minMbps: SPEED.MIN_MBPS }), 1);
+  const restored = state.nodes['1.1.1.1:443'];
+  assert.equal(restored.st, STATUS.DONE);
+  assert.equal(restored.why, null);
+  assert.equal(restored.sf, 0);
+  assert.equal(restored.mbps, 128.2);
+  // at 归零 → 视为过期，进入复测队列，也可被新的合格节点替换
+  assert.equal(isStale(restored, 12345), true);
+  assert.equal(isServable(restored), true);
+
+  assert.equal(state.nodes['2.2.2.2:443'].st, STATUS.SKIP);
+  assert.equal(state.nodes['3.3.3.3:443'].st, STATUS.SKIP);
+  assert.equal(state.nodes['4.4.4.4:443'].st, STATUS.SKIP);
+  // 幂等：再次调用不产生新的恢复
+  assert.equal(restoreQualifiedDead(state, { minMbps: SPEED.MIN_MBPS }), 0);
 });
